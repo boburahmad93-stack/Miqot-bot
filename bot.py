@@ -55,7 +55,8 @@ SUB_OFFER_AFTER = int(os.environ.get("SUB_OFFER_AFTER", "3"))       # nechanchi 
 SUB_OFFER_URL = os.environ.get("SUB_OFFER_URL", "https://t.me/miqot1oybot")
 WINBACK_DAYS_1 = int(os.environ.get("WINBACK_DAYS_1", "7"))         # 1-bosqich: necha kundan keyin
 WINBACK_DAYS_2 = int(os.environ.get("WINBACK_DAYS_2", "21"))        # 2-bosqich: necha kundan keyin
-WINBACK_BONUS = float(os.environ.get("WINBACK_BONUS", "10"))        # 2-bosqichda beriladigan bonus (SAR)
+# Uxlab qolgan mijozga bonus BERILMAYDI — xabar yuboriladi, xolos.
+# (Avval 2-bosqichda keshbek qo'shilardi, hisoblar shishib ketgani uchun olib tashlandi.)
 WINBACK_HOUR = int(os.environ.get("WINBACK_HOUR", "12"))            # har kuni soat nechada tekshiriladi
 REPEAT_MIN_TOTAL = float(os.environ.get("REPEAT_MIN_TOTAL", "30"))  # takrorlash uchun eng kam summa
 DISH_PHOTOS_DIR = os.path.join(DATA_DIR, "static", "dishes")
@@ -741,13 +742,13 @@ TEXTS = {
         "id": "Halo, {ism}! 😊\nSudah seminggu tidak ada pesanan dari Anda, kami merindukan Anda.\nApakah ada yang kurang pas — makanan, waktu, atau hal lain? Tulis saja kepada kami, pendapat Anda penting 🙏",
     },
     "wb_21": {
-        "uz": "{ism}, sizni yana mehmon qilgimiz keldi 🍲\nHisobingizga {bonus} bonus qo'shdik, keyingi buyurtmada ishlatishingiz mumkin. {biz} sizni kutadi!",
-        "ar": "{ism}، نشتاق لضيافتك مرة أخرى 🍲\nأضفنا {bonus} إلى رصيدك، يمكنك استخدامه في طلبك القادم. {biz} في انتظارك!",
-        "en": "{ism}, we would love to host you again 🍲\nWe have added a {bonus} bonus to your balance — use it on your next order. {biz} is waiting for you!",
-        "ru": "{ism}, мы будем рады снова вас угостить 🍲\nМы добавили на ваш баланс бонус {bonus} — используйте его в следующем заказе. {biz} вас ждёт!",
-        "tr": "{ism}, sizi yeniden ağırlamak isteriz 🍲\nBakiyenize {bonus} bonus ekledik, bir sonraki siparişinizde kullanabilirsiniz. {biz} sizi bekliyor!",
-        "ur": "{ism}، ہم آپ کی دوبارہ میزبانی کرنا چاہتے ہیں 🍲\nہم نے آپ کے بیلنس میں {bonus} بونس شامل کیا ہے۔ {biz} آپ کا منتظر ہے!",
-        "id": "{ism}, kami ingin menjamu Anda lagi 🍲\nKami menambahkan bonus {bonus} ke saldo Anda, pakai pada pesanan berikutnya. {biz} menunggu Anda!",
+        "uz": "{ism}, sizni yana mehmon qilgimiz keldi 🍲\nYangi taomlarimiz tayyor — bir ko'rib chiqing. {biz} sizni kutadi!",
+        "ar": "{ism}، نشتاق لضيافتك مرة أخرى 🍲\nأطباقنا الجديدة جاهزة — ألق نظرة. {biz} في انتظارك!",
+        "en": "{ism}, we would love to host you again 🍲\nOur new dishes are ready — take a look. {biz} is waiting for you!",
+        "ru": "{ism}, мы будем рады снова вас угостить 🍲\nНовые блюда уже готовы — загляните. {biz} вас ждёт!",
+        "tr": "{ism}, sizi yeniden ağırlamak isteriz 🍲\nYeni yemeklerimiz hazır — bir göz atın. {biz} sizi bekliyor!",
+        "ur": "{ism}، ہم آپ کی دوبارہ میزبانی کرنا چاہتے ہیں 🍲\nہمارے نئے کھانے تیار ہیں۔ {biz} آپ کا منتظر ہے!",
+        "id": "{ism}, kami ingin menjamu Anda lagi 🍲\nMenu baru kami sudah siap — silakan lihat. {biz} menunggu Anda!",
     },
     "btn_feedback": {
         "uz": "✉️ Fikr bildirish", "ar": "✉️ شاركنا رأيك", "en": "✉️ Share feedback",
@@ -1283,6 +1284,83 @@ def cashback_move(user_id, delta, order_id=None, note=""):
         data[uid] = rec
         save_cashback(data)
     return new_bal
+
+WB_BONUS_NOTE = "uxlab qolgan mijozga bonus"
+WB_REFUND_NOTE = "xabar yetmadi, bonus qaytarildi"
+
+def winback_bonus_scan():
+    """Uxlab qolgan mijozlarga berilgan bonuslarni tarixdan topadi.
+
+    Qaytaradi: [{uid, ism, berilgan, yechiladi, balans}], jami.
+    'berilgan' — bekor qilinmagan bonuslar yig'indisi.
+    'yechiladi' — shundan hozirgi balansdan haqiqatda yecha oladigan qismi
+    (mijoz allaqachon sarflagan bo'lsa, balans manfiyga tushmaydi).
+    """
+    data = load_cashback()
+    users = load_users()
+    natija = []
+    for uid, rec in data.items():
+        berilgan = 0.0
+        for h in (rec.get("history") or []):
+            if h.get("wb_cleared"):
+                continue
+            note = h.get("note") or ""
+            d = money(h.get("delta", 0))
+            if note == WB_BONUS_NOTE and d > 0:
+                berilgan += d
+            elif note == WB_REFUND_NOTE and d < 0:
+                berilgan += d          # bu bonus allaqachon qaytarilgan
+        berilgan = money(berilgan)
+        if berilgan <= 0:
+            continue
+        bal = money(rec.get("balance", 0))
+        natija.append({
+            "uid": uid,
+            "ism": (users.get(str(uid)) or {}).get("name") or f"id {uid}",
+            "berilgan": berilgan,
+            "yechiladi": money(min(berilgan, bal)),
+            "balans": bal,
+        })
+    natija.sort(key=lambda x: -x["berilgan"])
+    return natija, money(sum(x["berilgan"] for x in natija))
+
+def winback_bonus_clear():
+    """Topilgan bonuslarni balansdan yechadi va tarixda belgilab qo'yadi.
+
+    Ikki marta ishlatilsa ham ikki marta yechmaydi — yechilgan yozuvlar
+    'wb_cleared' bilan belgilanadi.
+    """
+    with DATA_LOCK:
+        royxat, _ = winback_bonus_scan()
+        if not royxat:
+            return 0, 0.0
+        data = load_cashback()
+        yechildi = 0.0
+        for item in royxat:
+            uid = item["uid"]
+            rec = data.get(uid)
+            if not rec:
+                continue
+            olinadi = money(min(item["berilgan"], money(rec.get("balance", 0))))
+            if olinadi > 0:
+                yangi = money(money(rec.get("balance", 0)) - olinadi)
+                rec["balance"] = yangi
+                rec["spent"] = money(rec.get("spent", 0) + olinadi)
+                hist = rec.get("history") or []
+                hist.append({"ts": int(time.time()), "delta": -olinadi, "order": None,
+                             "note": "uxlab qolgan bonus bekor qilindi",
+                             "balance": yangi, "wb_cleared": True})
+                rec["history"] = hist[-40:]
+                yechildi = money(yechildi + olinadi)
+            # bonus yozuvlarini belgilaymiz — qayta hisoblanmasin
+            for h in (rec.get("history") or []):
+                if (h.get("note") in (WB_BONUS_NOTE, WB_REFUND_NOTE)
+                        and not h.get("wb_cleared")):
+                    h["wb_cleared"] = True
+            rec["updated_at"] = int(time.time())
+            data[uid] = rec
+        save_cashback(data)
+    return len(royxat), yechildi
 
 def cashback_for(amount):
     """Shu summadan qancha keshbek yoziladi."""
@@ -3797,19 +3875,15 @@ def run_winback(report_to=None):
         if ob:
             kb.add(ob)
         kb.add(types.InlineKeyboardButton(t("btn_feedback", lang), callback_data="wb:fb"))
-        # bonusni avval qo'shamiz — xabarda u haqida yozilgan
-        cashback_move(uid, WINBACK_BONUS, None, "uxlab qolgan mijozga bonus")
         try:
             bot.send_message(uid, t("wb_21", lang, ism=customer_name_of(uid, users),
-                                    bonus=fmt_sum(WINBACK_BONUS), biz=BUSINESS_NAME),
+                                    biz=BUSINESS_NAME),
                              reply_markup=kb)
             winback_mark(uid, "s21")
             sent2 += 1
             ok_list.append(f"{WINBACK_DAYS_2}k • " + wb_who(uid, users))
         except Exception as e:
             fail_list.append(wb_who(uid, users) + f" — {e}")
-            # xabar yetib bormadi — bonusni qaytarib olamiz, keyingi safar qayta uriniladi
-            cashback_move(uid, -WINBACK_BONUS, None, "xabar yetmadi, bonus qaytarildi")
             _winback_failed(uid, e)
         time.sleep(0.06)
 
@@ -3817,8 +3891,6 @@ def run_winback(report_to=None):
         text = (f"\U0001F634 Uxlab qolgan mijozlar: "
                 f"{WINBACK_DAYS_1} kunlik \u2014 {sent1} ta, "
                 f"{WINBACK_DAYS_2} kunlik \u2014 {sent2} ta xabar yuborildi.")
-        if sent2:
-            text += f"\n\U0001F381 Berilgan bonus: {fmt_sum(sent2 * WINBACK_BONUS)}"
         if ok_list:
             text += "\n\nXabar ketganlar:\n" + "\n".join("  " + x for x in ok_list[:25])
             if len(ok_list) > 25:
@@ -3888,7 +3960,7 @@ def cmd_sleepers(message):
         bot.send_message(uid, t("wb_7", lang, ism=customer_name_of(uid, users_t)), reply_markup=kb1)
         bot.send_message(uid, f"\U0001F9EA Sinov — {WINBACK_DAYS_2} kunlik xabar:")
         bot.send_message(uid, t("wb_21", lang, ism=customer_name_of(uid, users_t),
-                                bonus=fmt_sum(WINBACK_BONUS), biz=BUSINESS_NAME), reply_markup=kb2)
+                                biz=BUSINESS_NAME), reply_markup=kb2)
         return
 
     if arg in ("royxat", "ro'yxat", "list", "kim"):
@@ -4500,6 +4572,48 @@ def cmd_set_stock(message):
         dish["stock"] = soni
         save_menu(menu)
         bot.send_message(message.chat.id, f"{dish['name']} — zaxira {soni} dona qilib belgilandi.")
+
+@bot.message_handler(commands=["bonus_tozalash"])
+def cmd_clear_winback_bonus(message):
+    """Uxlab qolgan mijozlarga berilgan keshbek bonuslarini qaytarib oladi."""
+    if not is_owner(message.chat.id):
+        return
+    arg = (message.text or "").split()[1:2]
+    tasdiq = (arg[0].lower() if arg else "") in ("ha", "yes", "ok", "tasdiq")
+
+    royxat, jami = winback_bonus_scan()
+    if not royxat:
+        bot.send_message(message.chat.id,
+            "\u2705 Uxlab qolgan mijozlarga berilgan bonus topilmadi \u2014 tozalashga hech narsa yo'q.")
+        return
+
+    yechiladi = money(sum(x["yechiladi"] for x in royxat))
+    if not tasdiq:
+        satrlar = []
+        for x in royxat[:20]:
+            satr = f"  {x['ism']} \u2014 {fmt_sum(x['berilgan'])}"
+            if x["yechiladi"] < x["berilgan"]:
+                satr += f" (balansida {fmt_sum(x['balans'])}, {fmt_sum(x['yechiladi'])} yechiladi)"
+            satrlar.append(satr)
+        qoshimcha = f"\n  ...va yana {len(royxat) - 20} ta" if len(royxat) > 20 else ""
+        bot.send_message(message.chat.id,
+            f"\U0001F9F9 Uxlab qolgan mijozlarga berilgan bonuslar\n\n"
+            f"Mijozlar: {len(royxat)} ta\n"
+            f"Berilgan: {fmt_sum(jami)}\n"
+            f"Yechiladi: {fmt_sum(yechiladi)}\n\n"
+            + "\n".join(satrlar) + qoshimcha +
+            "\n\nFarq bo'lsa \u2014 bir qismi allaqachon taomga sarflangan, "
+            "balans manfiyga tushmaydi.\n\n"
+            "Tasdiqlash uchun: /bonus_tozalash ha")
+        return
+
+    nechta, yechildi = winback_bonus_clear()
+    bot.send_message(message.chat.id,
+        f"\u2705 Tozalandi.\n\n"
+        f"Mijozlar: {nechta} ta\n"
+        f"Yechilgan summa: {fmt_sum(yechildi)}\n\n"
+        "Bundan buyon uxlab qolgan mijozlarga bonus berilmaydi \u2014 "
+        "faqat xabar yuboriladi.")
 
 @bot.message_handler(commands=["tugaganda"])
 def cmd_soldout_alerts(message):
