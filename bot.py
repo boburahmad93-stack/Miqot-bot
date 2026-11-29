@@ -444,6 +444,15 @@ TEXTS = {
         "ur": "💰 کل: {sum} (ڈیلیوری پر نقد)",
         "id": "💰 Total: {sum} (tunai saat pengantaran)",
     },
+    "menu_empty": {
+        "uz": "\U0001F373 Bugungi menyu hali tayyorlanmoqda.\n\nBir ozdan keyin qarab ko'ring \u2014 taomlar qo'shilishi bilan shu yerda chiqadi.",
+        "ar": "\U0001F373 \u0642\u0627\u0626\u0645\u0629 \u0627\u0644\u064a\u0648\u0645 \u0642\u064a\u062f \u0627\u0644\u0625\u0639\u062f\u0627\u062f.\n\n\u0627\u0644\u0631\u062c\u0627\u0621 \u0627\u0644\u0645\u062d\u0627\u0648\u0644\u0629 \u0628\u0639\u062f \u0642\u0644\u064a\u0644.",
+        "en": "\U0001F373 Today's menu is still being prepared.\n\nPlease check back shortly \u2014 dishes will appear here as they're added.",
+        "ru": "\U0001F373 \u041c\u0435\u043d\u044e \u043d\u0430 \u0441\u0435\u0433\u043e\u0434\u043d\u044f \u0435\u0449\u0451 \u0433\u043e\u0442\u043e\u0432\u0438\u0442\u0441\u044f.\n\n\u0417\u0430\u0433\u043b\u044f\u043d\u0438\u0442\u0435 \u0447\u0443\u0442\u044c \u043f\u043e\u0437\u0436\u0435.",
+        "tr": "\U0001F373 Bug\u00fcn\u00fcn men\u00fcs\u00fc hen\u00fcz haz\u0131rlan\u0131yor.\n\nL\u00fctfen biraz sonra tekrar bak\u0131n.",
+        "ur": "\U0001F373 \u0622\u062c \u06a9\u0627 \u0645\u06cc\u0646\u06cc\u0648 \u0627\u0628\u06be\u06cc \u062a\u06cc\u0627\u0631 \u06c1\u0648 \u0631\u06c1\u0627 \u06c1\u06d2\u06d4\n\n\u062a\u06be\u0648\u0691\u06cc \u062f\u06cc\u0631 \u0628\u0639\u062f \u062f\u06cc\u06a9\u06be\u06cc\u06ba\u06d4",
+        "id": "\U0001F373 Menu hari ini masih disiapkan.\n\nSilakan cek lagi sebentar lagi.",
+    },
     "receipt_total_plain": {
         "uz": "\U0001F4B0 Jami: {sum}",
         "ar": "\U0001F4B0 \u0627\u0644\u0625\u062c\u0645\u0627\u0644\u064a: {sum}",
@@ -1850,6 +1859,9 @@ def main_keyboard(user_id=None, username=None, lang=None):
             kitchen_url = f"{WEBAPP_URL}/kitchen?{params}"
             kb.row(types.KeyboardButton("🧑‍🍳 Menyuni boshqarish", web_app=types.WebAppInfo(url=admin_url)))
             kb.row(types.KeyboardButton("🖨 Oshxona", web_app=types.WebAppInfo(url=kitchen_url)))
+            zaxira_url = f"{WEBAPP_URL}/zaxira?{params}"
+            kb.row(types.KeyboardButton("📝 Bugungi menyu",
+                                        web_app=types.WebAppInfo(url=zaxira_url)))
             hisob_url = f"{WEBAPP_URL}/hisob?{params}"
             kb.row(types.KeyboardButton("📒 Nasiya va avans",
                                         web_app=types.WebAppInfo(url=hisob_url)))
@@ -1935,6 +1947,51 @@ def cmd_start(message):
 
 # ---------- menyuni ko'rsatish (chat fallback) ----------
 
+SOLDOUT_FILE = os.path.join(DATA_DIR, "soldout_cfg.json")
+
+def soldout_alerts_on():
+    """Taom tugaganda egasiga xabar borsinmi. Odatda o'chiq — /tugaganda bilan yoqiladi."""
+    return bool(load_json(SOLDOUT_FILE, {}).get("on"))
+
+def set_soldout_alerts(on):
+    save_json(SOLDOUT_FILE, {"on": bool(on)})
+    return bool(on)
+
+def warn_stock_events(tugaganlar, menyu_bosh):
+    """Buyurtmadan keyin: qaysi taom tugadi va menyu butunlay bo'shab qolmadimi."""
+    try:
+        if tugaganlar and soldout_alerts_on():
+            matn = "\u26A0\uFE0F Tugadi: " + ", ".join(tugaganlar[:10])
+            for rid in notify_recipients():
+                try:
+                    bot.send_message(rid, matn)
+                except Exception:
+                    pass
+        if menyu_bosh:
+            for rid in notify_recipients():
+                try:
+                    bot.send_message(rid,
+                        "\U0001F6A8 Menyuda birorta ham taom qolmadi \u2014 mijozlar bo'sh "
+                        "menyu ko'rmoqda.\n\n\u00abBugungi menyu\u00bb tugmasidan qoldiqlarni kiriting.")
+                except Exception:
+                    pass
+    except Exception as e:
+        print(f"Zaxira xabari yuborilmadi: {e}")
+
+def dish_in_stock(d):
+    """Taom mijozga ko'rinadimi.
+
+    Qoldig'i nol bo'lgan taom botda umuman bo'lmaydi — oshxonada yo'q narsa
+    menyuda ham turmaydi. Qoldiq umuman qo'yilmagan bo'lsa (None) — cheksiz,
+    doim ko'rinadi (suv, sotib olinadigan ichimliklar uchun).
+    """
+    s = d.get("stock")
+    return s is None or s > 0
+
+def menu_for_customer(menu=None):
+    """Mijozga ko'rsatiladigan menyu — faqat qoldig'i bor taomlar."""
+    return [d for d in (load_menu() if menu is None else menu) if dish_in_stock(d)]
+
 def sort_menu_by_availability(menu):
     """Mavjud taomlar avval, tugaganlari oxirida — ikkalasi ichida qo'shilgan tartib saqlanadi."""
     def is_sold_out(d):
@@ -1984,9 +2041,9 @@ def send_dish_card(chat_id, dish, caption, kb):
     bot.send_message(chat_id, caption, reply_markup=kb)
 
 def send_menu(chat_id):
-    menu = load_menu()
+    menu = menu_for_customer()
     if not menu:
-        bot.send_message(chat_id, "Menyu hozircha bo'sh.")
+        bot.send_message(chat_id, t("menu_empty", get_user_lang(chat_id)))
         return
     disc = get_discount()
     if disc["active"]:
@@ -2517,10 +2574,16 @@ def _create_order_locked(items_cart, customer_name, phone, latitude, longitude, 
                           f"Hozir {fmt_sum(total)}, yana {fmt_sum(yetmaydi)} qo'shsangiz bo'ldi.")
 
     # zaxirani kamaytiramiz
+    tugaganlar = []
     for dish, qty in parsed_cart:
         if dish.get("stock") is not None:
+            oldin = dish["stock"]
             dish["stock"] = max(0, dish["stock"] - qty)
+            if oldin > 0 and dish["stock"] == 0:
+                tugaganlar.append(dish["name"])
     save_menu(full_menu)
+    # endi menyuda birorta taom qoldimi — bo'sh qolsa egasiga xabar beramiz
+    menyu_bosh = not menu_for_customer(full_menu)
 
     # keshbek: balansdan buyurtma summasidan oshmaydigan qismi ishlatiladi
     cb_used = 0.0
@@ -2569,6 +2632,7 @@ def _create_order_locked(items_cart, customer_name, phone, latitude, longitude, 
         cashback_move(tg_user_id, -cb_used, order["id"], "buyurtmada ishlatildi")
     if adv_used > 0:
         account_move(tg_user_id, -adv_used, order["id"], "avans buyurtmada ishlatildi")
+    warn_stock_events(tugaganlar, menyu_bosh)
     if tg_user_id:
         try:
             users = load_users()
@@ -4437,6 +4501,27 @@ def cmd_set_stock(message):
         save_menu(menu)
         bot.send_message(message.chat.id, f"{dish['name']} — zaxira {soni} dona qilib belgilandi.")
 
+@bot.message_handler(commands=["tugaganda"])
+def cmd_soldout_alerts(message):
+    """Taom tugaganda xabar kelsinmi — yoqish/o'chirish."""
+    if not is_owner(message.chat.id):
+        return
+    arg = (message.text or "").split()[1:2]
+    arg = (arg[0].lower() if arg else "")
+    if arg in ("on", "yoq", "yoq\u2018", "1", "ha"):
+        set_soldout_alerts(True)
+        bot.send_message(message.chat.id,
+            "\u2705 Endi biror taom tugaganda sizga xabar keladi.\n"
+            "O'chirish: /tugaganda off")
+    elif arg in ("off", "ochir", "o\u2018chir", "0", "yo\u2018q", "yoq"):
+        set_soldout_alerts(False)
+        bot.send_message(message.chat.id, "\U0001F515 Tugagan taom haqida xabar o'chirildi.")
+    else:
+        holat = "yoqilgan" if soldout_alerts_on() else "o'chirilgan"
+        bot.send_message(message.chat.id,
+            f"Taom tugaganda xabar: {holat}.\n\n"
+            "Yoqish: /tugaganda on\nO'chirish: /tugaganda off")
+
 @bot.message_handler(commands=["reset_stock"])
 def cmd_reset_stock(message):
     if not is_owner(message.chat.id):
@@ -4636,7 +4721,8 @@ def serve_logo():
 
 @app.route("/api/menu")
 def api_menu():
-    menu = load_menu()
+    # tugagan taomlar mijozga umuman ko'rinmaydi
+    menu = menu_for_customer()
     disc = get_discount()
     grouped = group_menu_by_category(menu)
     out = []
@@ -6608,6 +6694,219 @@ def admin_page():
             .replace("__VER__", APP_VERSION))
     return no_cache(html)
 
+ZAXIRA_PAGE_HTML = """<!doctype html>
+<html lang="uz"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Bugungi menyu</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root{ --bg:#0a1230; --card:#141c3d; --line:#26305c; --ink:#eef1ff;
+         --dim:#9aa4cc; --gold:#f2c14e; --ok:#43d17c; --err:#ff6b6b; }
+  *{ box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  body{ margin:0; background:var(--bg); color:var(--ink);
+        font:15px/1.45 -apple-system,Segoe UI,Roboto,sans-serif; padding-bottom:150px; }
+  header{ position:sticky; top:0; z-index:5; background:var(--bg);
+          border-bottom:1px solid var(--line); padding:12px 14px; }
+  h1{ font-size:16px; margin:0 0 8px; }
+  .sum{ display:flex; gap:10px; }
+  .sum div{ flex:1; background:var(--card); border:1px solid var(--line);
+            border-radius:11px; padding:9px 11px; }
+  .sum b{ display:block; font-size:17px; margin-top:2px; }
+  .sum .on b{ color:var(--ok); }
+  .sum .off b{ color:var(--dim); }
+  .sum span{ font-size:11.5px; color:var(--dim); }
+  main{ padding:10px 12px 0; }
+  .cat{ font-size:12px; color:var(--gold); font-weight:700; letter-spacing:.4px;
+        margin:16px 2px 7px; text-transform:uppercase; }
+  .row{ display:flex; align-items:center; gap:10px; background:var(--card);
+        border:1px solid var(--line); border-radius:12px;
+        padding:9px 10px; margin-bottom:7px; }
+  .row.zero{ opacity:.78; }
+  .nm{ flex:1; min-width:0; }
+  .nm b{ display:block; font-weight:600; font-size:14px;
+         overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .nm span{ font-size:11.5px; color:var(--dim); }
+  .row.zero .nm span{ color:var(--err); }
+  .ctl{ display:flex; align-items:center; gap:6px; flex:none; }
+  .ctl button{ width:34px; height:34px; border-radius:9px; border:1px solid var(--line);
+               background:#1b2550; color:var(--ink); font-size:19px; font-weight:700; }
+  .ctl button:active{ background:#243063; }
+  .ctl input{ width:58px; height:34px; text-align:center; border-radius:9px;
+              border:1px solid var(--line); background:#0d1538; color:var(--ink);
+              font-size:15px; font-weight:700; }
+  .ctl input:disabled{ color:var(--gold); }
+  .inf{ width:34px; height:34px; border-radius:9px; border:1px solid var(--line);
+        background:#1b2550; color:var(--dim); font-size:15px; font-weight:700; }
+  .inf.on{ background:var(--gold); color:#2a1f00; border-color:var(--gold); }
+  footer{ position:fixed; left:0; right:0; bottom:0; padding:11px 12px;
+          padding-bottom:calc(11px + env(safe-area-inset-bottom));
+          background:linear-gradient(180deg,rgba(10,18,48,0),var(--bg) 28%); }
+  .save{ width:100%; height:48px; border:0; border-radius:13px; background:var(--gold);
+         color:#2a1f00; font-size:16px; font-weight:800; }
+  .save:disabled{ opacity:.5; }
+  .msg{ margin:10px 12px 0; padding:10px 12px; border-radius:11px; font-size:13.5px; }
+  .msg.err{ background:rgba(255,107,107,.14); border:1px solid rgba(255,107,107,.4); }
+  .msg.ok{ background:rgba(67,209,124,.14); border:1px solid rgba(67,209,124,.4); }
+  .msg.warn{ background:rgba(242,193,78,.14); border:1px solid rgba(242,193,78,.4); }
+  .hint{ color:var(--dim); font-size:12px; margin:12px 14px 0; line-height:1.5; }
+</style></head>
+<body>
+<header>
+  <h1>Bugungi menyu</h1>
+  <div class="sum">
+    <div class="on"><span>Botda ko'rinadi</span><b id="s_on">—</b></div>
+    <div class="off"><span>Ko'rinmaydi</span><b id="s_off">—</b></div>
+  </div>
+</header>
+<div id="msg"></div>
+<main id="list"></main>
+<div class="hint">
+  Qoldig'i <b>0</b> bo'lgan taom botda umuman ko'rinmaydi.
+  <b>&#8734;</b> — cheksiz, har doim ko'rinadi (suv, ichimliklar uchun).
+  Kechadan qolgani o'z raqami bilan turadi — tegmasangiz shundayligicha qoladi.
+</div>
+<footer><button class="save" id="b_save" disabled>Saqlash</button></footer>
+
+<script>
+(function(){
+  var tg = window.Telegram && window.Telegram.WebApp;
+  try{ if (tg){ tg.ready(); tg.expand(); } }catch(e){}
+
+  var Q = new URLSearchParams(location.search);
+  function auth(){
+    var p = new URLSearchParams();
+    ['uid','uname','ts','sig'].forEach(function(k){
+      if (Q.get(k) !== null) p.set(k, Q.get(k));
+    });
+    return p.toString();
+  }
+  function $(id){ return document.getElementById(id); }
+  function esc(x){ return String(x == null ? '' : x)
+    .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+  function say(text, kind){
+    $('msg').innerHTML = text ? '<div class="msg ' + (kind || 'ok') + '">' + text + '</div>' : '';
+  }
+  function haptic(){ try{ tg.HapticFeedback.impactOccurred('light'); }catch(e){} }
+
+  var dishes = [];          // {id, name, category, stock}  stock: son yoki null
+  var changed = {};         // id -> yangi qiymat
+
+  function cur(d){ return (d.id in changed) ? changed[d.id] : d.stock; }
+
+  function counts(){
+    var on = 0, off = 0;
+    dishes.forEach(function(d){
+      var v = cur(d);
+      if (v === null || v > 0) on++; else off++;
+    });
+    $('s_on').textContent = on;
+    $('s_off').textContent = off;
+    $('b_save').disabled = !Object.keys(changed).length;
+    if (!on) say('Hozir botda birorta taom ko\\u2018rinmaydi \\u2014 mijozlar bo\\u2018sh menyu ko\\u2018radi.', 'warn');
+    else if (!Object.keys(changed).length) say('');
+  }
+
+  function rowHtml(d){
+    var v = cur(d);
+    var cheksiz = (v === null);
+    var nol = (!cheksiz && v <= 0);
+    return '<div class="row' + (nol ? ' zero' : '') + '" data-id="' + d.id + '">' +
+      '<div class="nm"><b>' + esc(d.name) + '</b>' +
+        '<span>' + (cheksiz ? 'cheksiz \\u2014 doim ko\\u2018rinadi'
+                            : (nol ? 'botda ko\\u2018rinmaydi' : v + ' dona qoldi')) + '</span></div>' +
+      '<div class="ctl">' +
+        '<button data-act="dec">\\u2212</button>' +
+        '<input inputmode="numeric" data-act="set" value="' + (cheksiz ? '\\u221E' : v) + '"' +
+          (cheksiz ? ' disabled' : '') + '>' +
+        '<button data-act="inc">+</button>' +
+        '<button class="inf' + (cheksiz ? ' on' : '') + '" data-act="inf">\\u221E</button>' +
+      '</div></div>';
+  }
+
+  function render(){
+    var byCat = {}, order = [];
+    dishes.forEach(function(d){
+      if (!byCat[d.category]){ byCat[d.category] = []; order.push(d.category); }
+      byCat[d.category].push(d);
+    });
+    $('list').innerHTML = order.map(function(c){
+      return '<div class="cat">' + esc(c) + '</div>' +
+             byCat[c].map(rowHtml).join('');
+    }).join('');
+    counts();
+  }
+
+  function setVal(id, v){
+    var d = dishes.find(function(x){ return x.id === id; });
+    if (!d) return;
+    if (v !== null && v < 0) v = 0;
+    if (v === d.stock) delete changed[id]; else changed[id] = v;
+    var row = document.querySelector('.row[data-id="' + id + '"]');
+    if (row){ row.outerHTML = rowHtml(d); }
+    counts();
+  }
+
+  $('list').addEventListener('click', function(e){
+    var b = e.target.closest('button'); if (!b) return;
+    var row = b.closest('.row'); if (!row) return;
+    var id = parseInt(row.getAttribute('data-id'), 10);
+    var d = dishes.find(function(x){ return x.id === id; }); if (!d) return;
+    var v = cur(d);
+    var act = b.getAttribute('data-act');
+    haptic();
+    if (act === 'inf'){ setVal(id, v === null ? 0 : null); return; }
+    if (v === null) return;                       // cheksizda +/− ishlamaydi
+    setVal(id, act === 'inc' ? v + 1 : v - 1);
+  });
+
+  $('list').addEventListener('change', function(e){
+    var inp = e.target; if (inp.getAttribute('data-act') !== 'set') return;
+    var row = inp.closest('.row');
+    var id = parseInt(row.getAttribute('data-id'), 10);
+    var n = parseInt(String(inp.value).replace(/[^0-9]/g, ''), 10);
+    setVal(id, isNaN(n) ? 0 : n);
+  });
+
+  $('b_save').addEventListener('click', async function(){
+    var items = Object.keys(changed).map(function(k){
+      return { id: parseInt(k, 10), stock: changed[k] };
+    });
+    if (!items.length) return;
+    $('b_save').disabled = true;
+    try{
+      var r = await fetch('/api/zaxira/save?' + auth(), {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ items: items })
+      });
+      var d = await r.json();
+      if (!r.ok || d.error){ say(esc(d.error || 'Saqlanmadi'), 'err'); $('b_save').disabled = false; return; }
+      changed = {};
+      await load();
+      say('\\u2705 Saqlandi \\u2014 ' + items.length + ' ta taom yangilandi.', 'ok');
+      haptic();
+    }catch(e){
+      say('Server javob bermadi.', 'err');
+      $('b_save').disabled = false;
+    }
+  });
+
+  async function load(){
+    try{
+      var r = await fetch('/api/zaxira/data?' + auth());
+      if (r.status === 403){ say('Ruxsat yo\\u2018q \\u2014 botdan qaytadan oching.', 'err'); return; }
+      var d = await r.json();
+      dishes = d.dishes || [];
+      render();
+    }catch(e){
+      say('Server javob bermadi.', 'err');
+    }
+  }
+  load();
+})();
+</script>
+</body></html>"""
+
+
 TGORDER_PAGE_HTML = """<!doctype html>
 <html lang="uz">
 <head>
@@ -7256,6 +7555,68 @@ HISOB_PAGE_HTML = """<!doctype html>
 </body>
 </html>
 """
+
+@app.route("/zaxira")
+def zaxira_page():
+    if not admin_from_request():
+        return "Ruxsat yo'q", 403
+    return no_cache(ZAXIRA_PAGE_HTML)
+
+@app.route("/api/zaxira/data")
+def api_zaxira_data():
+    """Hamma taom — kategoriya tartibida, qoldig'i bilan."""
+    if not admin_from_request():
+        return jsonify({"error": "Ruxsat yo'q"}), 403
+    menu = load_menu()
+    # kategoriya bo'yicha guruhlaymiz, ichida menyudagi o'z tartibi saqlanadi
+    tartib = {c: i for i, c in enumerate(CATEGORIES)}
+    menu = sorted(enumerate(menu),
+                  key=lambda x: (tartib.get(x[1].get("category") or DEFAULT_CATEGORY, 999), x[0]))
+    menu = [d for _, d in menu]
+    return jsonify({"dishes": [{
+        "id": d["id"],
+        "name": d["name"],
+        "category": d.get("category") or DEFAULT_CATEGORY,
+        "stock": d.get("stock"),
+    } for d in menu]})
+
+@app.route("/api/zaxira/save", methods=["POST"])
+def api_zaxira_save():
+    """Qoldiqlarni bir yo'la yangilaydi. stock: son, yoki null — cheksiz."""
+    if not admin_from_request():
+        return jsonify({"error": "Ruxsat yo'q"}), 403
+    body = request.get_json(force=True, silent=True) or {}
+    items = body.get("items")
+    if not isinstance(items, list) or not items:
+        return jsonify({"error": "O'zgarish yo'q."}), 400
+
+    yangi = {}
+    for it in items[:500]:
+        try:
+            did = int(it.get("id"))
+        except Exception:
+            continue
+        raw = it.get("stock")
+        if raw is None:
+            yangi[did] = None
+        else:
+            try:
+                yangi[did] = max(0, int(raw))
+            except Exception:
+                continue
+    if not yangi:
+        return jsonify({"error": "O'zgarish yo'q."}), 400
+
+    with DATA_LOCK:
+        menu = load_menu()
+        sanoq = 0
+        for d in menu:
+            if d["id"] in yangi:
+                d["stock"] = yangi[d["id"]]
+                sanoq += 1
+        save_menu(menu)
+        qoldi = len(menu_for_customer(menu))
+    return jsonify({"ok": True, "updated": sanoq, "visible": qoldi})
 
 @app.route("/tgorder")
 def tgorder_page():
