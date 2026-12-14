@@ -4678,7 +4678,8 @@ def cmd_add_dish(message):
     bot.send_message(message.chat.id, f"Qo'shildi (rasmsiz): #{new_id} {name} — {fmt_sum(price)} | {category}{warn}\n"
                                        f"Diqqat: zaxira 0 — sotuvga chiqarish uchun /set_stock {new_id} soni yozing.")
 
-@bot.message_handler(content_types=["photo"])
+@bot.message_handler(content_types=["photo"],
+                     func=lambda m: is_owner(m.chat.id))
 def handle_owner_photo(message):
     if not is_owner(message.chat.id):
         return
@@ -8389,7 +8390,9 @@ def biz_cfg():
         "owner": s.get("biz_owner"),
         "on": bool(s.get("biz_on", True)),
         "text": s.get("biz_text") or BIZ_DEFAULT_TEXT,
-        "cooldown": int(s.get("biz_cooldown", 6)),      # soat
+        # 0 — har mijozga umri bo'yi bir marta javob beriladi (odatdagi holat).
+        # Musbat son — shuncha soatdan keyin yana javob berilaveradi.
+        "cooldown": int(s.get("biz_cooldown", 0)),      # soat
     }
 
 def biz_set(**kw):
@@ -8399,17 +8402,25 @@ def biz_set(**kw):
         save_settings(s)
 
 def biz_seen_ok(uid, hours):
-    """Shu mijozga yaqinda javob berilganmi. Berilmagan bo'lsa True va belgilaydi."""
+    """Shu mijozga javob yuborsa bo'ladimi. Yuborilsa — belgilab qo'yadi.
+
+    hours = 0 — faqat birinchi xabarga javob beriladi, keyin hech qachon.
+    Odam allaqachon tanish bo'lgach, har safar «botdan buyurtma bering» deb
+    turish bezovta qiladi.
+    """
     now = int(time.time())
     with DATA_LOCK:
         data = load_json(BIZSEEN_FILE, {})
         oxirgi = int(data.get(str(uid), 0))
-        if now - oxirgi < hours * 3600:
+        if oxirgi and hours <= 0:
+            return False                      # bir marta javob berilgan — tamom
+        if oxirgi and now - oxirgi < hours * 3600:
             return False
         data[str(uid)] = now
-        # ro'yxat cheksiz o'smasin
-        if len(data) > 3000:
-            eski = sorted(data.items(), key=lambda x: x[1])[:1000]
+        # ro'yxat cheksiz o'smasin. Eng eskilari tashlanadi — u odamlar
+        # ancha vaqtdan keyin qaytsa, salomlashuvni qayta olishadi.
+        if len(data) > 20000:
+            eski = sorted(data.items(), key=lambda x: x[1])[:5000]
             for k, _ in eski:
                 data.pop(k, None)
         save_json(BIZSEEN_FILE, data)
@@ -8448,8 +8459,15 @@ if hasattr(bot, "business_connection_handler"):
         except Exception as e:
             print(f"Business ulanishida xato: {e}")
 
+# Stiker, rasm, ovoz — mijozlar matndan tashqari shularni ham yuboradi.
+# Ro'yxat berilmasa telebot faqat matnni oladi va qolganiga javob bermaydi.
+BIZ_CONTENT_TYPES = ["text", "sticker", "photo", "video", "voice", "audio",
+                     "document", "animation", "video_note", "location",
+                     "contact", "venue", "poll", "dice", "story"]
+
 if BIZ_SUPPORTED:
-    @bot.business_message_handler(func=lambda m: True)
+    @bot.business_message_handler(func=lambda m: True,
+                                  content_types=BIZ_CONTENT_TYPES)
     def on_business_message(message):
         """Mijoz egasining shaxsiy chatiga yozdi."""
         try:
@@ -8519,9 +8537,12 @@ def cmd_business(message):
         except Exception:
             bot.send_message(message.chat.id, "Masalan: /biznes soat 6")
             return
-        biz_set(biz_cooldown=max(0, min(168, h)))
+        h = max(0, min(168, h))
+        biz_set(biz_cooldown=h)
         bot.send_message(message.chat.id,
-            f"✅ Bitta mijozga {max(0, min(168, h))} soatda bir marta javob beriladi.")
+            "✅ Har mijozga faqat BIR MARTA — birinchi xabariga javob beriladi."
+            if h == 0 else
+            f"✅ Bitta mijozga {h} soatda bir marta javob beriladi.")
         return
 
     cfg = biz_cfg()
@@ -8537,7 +8558,9 @@ def cmd_business(message):
     txt = ("💼 Telegram Business — shaxsiy akkaunt\n\n"
            f"Ulanish: {holat}\n"
            f"Avtomatik javob: {javob_holati}\n"
-           f"Takrorlash oralig'i: {cfg['cooldown']} soat\n\n")
+           + ("Takrorlash: faqat bir marta (birinchi xabarga)\n\n"
+              if cfg["cooldown"] <= 0 else
+              f"Takrorlash oralig'i: {cfg['cooldown']} soat\n\n"))
     if not cfg["conn"]:
         txt += ("Ulash uchun telefoningizda:\n"
                 "Sozlamalar → Telegram Business → Chatbots → "
@@ -8547,7 +8570,8 @@ def cmd_business(message):
             "\n— — —\n\n"
             "Boshqarish:\n"
             "/biznes matn <yangi matn> — javobni o'zgartirish\n"
-            "/biznes soat 6 — bitta mijozga necha soatda bir marta\n"
+            "/biznes soat 0 — har mijozga faqat bir marta (hozirgi holat)\n"
+            "/biznes soat 6 — yoki shuncha soatda bir marta\n"
             "/biznes off — vaqtincha o'chirish | /biznes on — yoqish")
     bot.send_message(message.chat.id, txt, reply_markup=biz_keyboard())
 
@@ -9310,6 +9334,57 @@ def handle_customer_free_text(message):
         except Exception:
             pass
     bot.send_message(message.chat.id, t("msg_received", get_user_lang(sender.id, getattr(sender, "language_code", None))))
+
+
+# Mijozlar matndan tashqari stiker, rasm, ovoz ham yuboradi.
+# Ro'yxat berilmasa telebot faqat matnni oladi va qolgani yo'qolib ketadi.
+CUSTOMER_MEDIA_TYPES = ["sticker", "photo", "voice", "video", "video_note",
+                        "audio", "document", "animation"]
+
+MEDIA_NAMES = {
+    "sticker": "stiker", "photo": "rasm", "voice": "ovozli xabar",
+    "video": "video", "video_note": "doirav video", "audio": "audio",
+    "document": "fayl", "animation": "GIF",
+}
+
+@bot.message_handler(
+    content_types=CUSTOMER_MEDIA_TYPES,
+    func=lambda m: (
+        m.from_user.id not in checkout_state
+        and m.from_user.id not in repeat_state
+        and not is_staff_or_admin(m.from_user.id)
+    )
+)
+def handle_customer_media(message):
+    """Mijoz stiker yoki rasm yubordi — u ham adminga yetib borishi kerak."""
+    sender = message.from_user
+    add_known_user(sender)
+    lang = get_user_lang(sender.id, getattr(sender, "language_code", None))
+
+    label = (f"{sender.first_name or ''} (@{sender.username})" if sender.username
+             else (sender.first_name or "Mijoz"))
+    turi = MEDIA_NAMES.get(message.content_type, message.content_type)
+    izoh = (getattr(message, "caption", "") or "").strip()
+    sarlavha = (f"\U0001F4E9 Mijozdan {turi}\n\U0001F464 {label} (ID: {sender.id})\n"
+                + (f"\n{izoh}\n" if izoh else "")
+                + "\n\u21A9\uFE0F Javob berish uchun shu xabarga \"Reply\" qiling.")
+
+    for recipient_id in notify_recipients():
+        try:
+            sent = bot.send_message(recipient_id, sarlavha)
+            support_message_map[(recipient_id, sent.message_id)] = sender.id
+        except Exception:
+            continue
+        # xabarning o'zini ham yuboramiz — stikerni ko'rib turgan ma'qul
+        try:
+            kochirma = bot.copy_message(recipient_id, message.chat.id, message.message_id)
+            mid = getattr(kochirma, "message_id", None)
+            if mid:
+                support_message_map[(recipient_id, mid)] = sender.id
+        except Exception as e:
+            print(f"Mijoz media xabari ko'chirilmadi: {e}")
+
+    bot.send_message(message.chat.id, t("msg_received", lang))
 
 
 # ======================================================================
