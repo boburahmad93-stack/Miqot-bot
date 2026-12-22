@@ -1096,6 +1096,8 @@ def set_hours(closed_today=None, schedule_on=None, open_time=None, close_time=No
     s = load_settings()
     h = s.get("hours") or {}
     if closed_today is not None:
+        if closed_today and not h.get("closed_today"):
+            h["closed_at"] = datetime.now(TIMEZONE).isoformat()   # ochilish eslatmasi uchun
         h["closed_today"] = bool(closed_today)
     if schedule_on is not None:
         h["schedule_on"] = bool(schedule_on)
@@ -1180,29 +1182,71 @@ def set_builder_min(value):
         s["yigma_min"] = money(max(0, value))
         save_settings(s)
 
+FRIDAY_DEFAULT_PERCENT = 17
+FRIDAY_ANNOUNCE_HOUR = int(os.environ.get("FRIDAY_ANNOUNCE_HOUR", "8"))   # juma e'loni soati (Riyadh)
+FRIDAY_CHANNEL = os.environ.get("FRIDAY_CHANNEL", "@miqotfood").strip()   # juma e'loni chiqadigan kanal; bo'sh qoldirilsa kanalga yuborilmaydi
+
+def _today_str():
+    return datetime.now(TIMEZONE).date().isoformat()
+
 def get_discount():
-    """Hozirgi aksiya: {'active': bool, 'percent': int}."""
+    """Hozirgi aksiya: {'active', 'percent', 'auto', 'friday'}.
+
+    Qoida:
+      • har juma (Riyadh vaqti) bot aksiyani o'zi yoqadi, shanba 00:00 da o'zi tushadi;
+      • qo'lda o'chirsangiz — faqat o'sha kun uchun o'chadi;
+      • qo'lda yoqsangiz — faqat o'sha kun uchun yonadi.
+    Hech qanday jadval kutilmaydi, shuning uchun bot qayta ishga tushsa ham to'g'ri ishlaydi.
+    """
     s = load_settings()
     d = s.get("discount") or {}
     try:
-        percent = int(d.get("percent", 0))
+        percent = int(d.get("percent") or FRIDAY_DEFAULT_PERCENT)
     except Exception:
-        percent = 0
-    percent = max(0, min(90, percent))
-    return {"active": bool(d.get("active")) and percent > 0, "percent": percent}
-
-def set_discount(active=None, percent=None):
-    s = load_settings()
-    d = s.get("discount") or {}
-    if percent is not None:
+        percent = FRIDAY_DEFAULT_PERCENT
+    percent = max(1, min(90, percent))
+    auto = d.get("auto_friday", True) is not False
+    today = _today_str()
+    friday = datetime.now(TIMEZONE).weekday() == 4
+    if d.get("off_date") == today:
+        active = False
+    elif d.get("on_date") == today:
+        active = True
         try:
-            d["percent"] = max(0, min(90, int(percent)))
+            percent = max(1, min(90, int(d.get("day_percent") or percent)))
         except Exception:
             pass
-    if active is not None:
-        d["active"] = bool(active)
-    s["discount"] = d
-    save_settings(s)
+    else:
+        active = auto and friday
+    return {"active": active, "percent": percent, "auto": auto, "friday": friday}
+
+def set_discount(active=None, percent=None, auto=None):
+    """Qo'lda yoqish/o'chirish faqat BUGUNGI kunga ta'sir qiladi."""
+    with DATA_LOCK:
+        s = load_settings()
+        d = s.get("discount") or {}
+        d.pop("active", None)            # eski "doimiy" holat endi ishlatilmaydi
+        if percent is not None:
+            try:
+                pct = max(1, min(90, int(percent)))
+                if active:
+                    d["day_percent"] = pct        # qo'lda yoqilgan kunning foizi — jumaga ta'sir qilmaydi
+                elif active is None:
+                    d["percent"] = pct            # juma foizi
+            except Exception:
+                pass
+        if auto is not None:
+            d["auto_friday"] = bool(auto)
+        if active is not None:
+            today = _today_str()
+            if active:
+                d["on_date"] = today
+                d.pop("off_date", None)
+            else:
+                d["off_date"] = today
+                d.pop("on_date", None)
+        s["discount"] = d
+        save_settings(s)
     return get_discount()
 
 def discounted_price(price, disc=None):
@@ -4440,18 +4484,30 @@ def cmd_sale(message):
     disc = get_discount()
     if len(parts) == 1:
         holat = f"YONIQ — barcha narx −{disc['percent']}%" if disc["active"] else "o'chiq"
+        avto = "yoniq (har juma o'zi yoqiladi)" if disc["auto"] else "o'chiq"
         bot.send_message(
             message.chat.id,
-            f"🏷 Aksiya holati: {holat}\n\n"
-            "Yoqish: /aksiya 17  (17% chegirma)\n"
-            "O'chirish: /aksiya off\n\n"
-            "Buni \"🧑‍🍳 Menyuni boshqarish\" panelidan bir bosishda ham qilish mumkin."
+            f"🏷 Bugun aksiya: {holat}\n"
+            f"🤖 Juma avtomati: {avto}\n\n"
+            "Bugunga yoqish: /aksiya 17\n"
+            "Bugunga o'chirish: /aksiya off\n"
+            "Juma avtomatini o'chirish/yoqish: /aksiya avto off | /aksiya avto on\n\n"
+            "Qo'lda yoqish/o'chirish faqat bugunga ta'sir qiladi, keyingi jumalar o'zgarmaydi."
         )
         return
     arg = parts[1].strip().lower()
+    if arg in ("avto", "auto"):
+        val = (parts[2].strip().lower() if len(parts) > 2 else "")
+        if val not in ("on", "off"):
+            bot.send_message(message.chat.id, "Format: /aksiya avto on  yoki  /aksiya avto off")
+            return
+        d = set_discount(auto=(val == "on"))
+        bot.send_message(message.chat.id, "🤖 Juma avtomati " + ("yoqildi — har juma aksiya o'zi yonadi."
+                                          if d["auto"] else "o'chirildi — endi faqat qo'lda."))
+        return
     if arg in ("off", "o'chir", "ochir", "0", "yo'q", "yoq"):
         set_discount(active=False)
-        bot.send_message(message.chat.id, "🏷 Aksiya o'chirildi — narxlar odatiyga qaytdi.")
+        bot.send_message(message.chat.id, "🏷 Aksiya bugunga o'chirildi. Keyingi jumalarga ta'sir qilmaydi.")
         return
     try:
         pct = int(arg.rstrip("%"))
@@ -4462,8 +4518,8 @@ def cmd_sale(message):
         bot.send_message(message.chat.id, "Chegirma foizi 1 dan 90 gacha bo'lishi kerak.")
         return
     d = set_discount(active=True, percent=pct)
-    bot.send_message(message.chat.id, f"🏷 Aksiya yoqildi — barcha taom narxi −{d['percent']}%.\n"
-                                       "O'chirish uchun: /aksiya off")
+    bot.send_message(message.chat.id, f"🏷 Aksiya bugunga yoqildi — barcha taom narxi −{d['percent']}%.\n"
+                                       "Ertaga o'zi tushadi. O'chirish uchun: /aksiya off")
 
 @bot.message_handler(commands=["set_category"])
 def cmd_set_category(message):
@@ -6269,7 +6325,7 @@ ADMIN_PAGE_HTML = """<!doctype html>
 
 <section class="card sale" id="saleCard">
   <h2>🏷 Juma aksiyasi</h2>
-  <p class="saleNote">Yoqsangiz barcha taom narxi shu foizga tushadi. O'chirsangiz — darhol odatiy narxga qaytadi.</p>
+  <p class="saleNote">Har juma bot aksiyani o'zi yoqadi va kun tugagach o'chiradi. Bu yerda yoqsangiz yoki o'chirsangiz — faqat bugunga ta'sir qiladi.</p>
   <div class="saleRow">
     <label class="pctWrap">Chegirma foizi
       <div class="pctBox"><input id="s_percent" type="number" min="1" max="90" inputmode="numeric" value="17"><span>%</span></div>
@@ -8008,8 +8064,8 @@ def api_admin_discount():
         return jsonify({"error": "Chegirma foizi 1 dan 90 gacha bo'lishi kerak."}), 400
     disc = set_discount(active=active, percent=percent)
     # adminlarga xabar beramiz — kim yoqqani/o'chirgani bilinib tursin
-    msg = (f"🏷 Aksiya YOQILDI — barcha taom narxi −{disc['percent']}%"
-           if disc["active"] else "🏷 Aksiya o'chirildi — narxlar odatiyga qaytdi.")
+    msg = (f"🏷 Aksiya bugunga YOQILDI — barcha taom narxi −{disc['percent']}%"
+           if disc["active"] else "🏷 Aksiya bugunga o'chirildi — keyingi jumalarga ta'sir qilmaydi.")
     for admin_id in load_admin_ids():
         try:
             bot.send_message(admin_id, msg)
@@ -8979,6 +9035,144 @@ def cmd_yesterday_report(message):
         return
     yday = datetime.now(TIMEZONE).date() - timedelta(days=1)
     bot.send_message(message.chat.id, build_daily_report_text(yday))
+
+FRIDAY_TEXT = (
+    "🎉 Bugun JUMA — Miqot Food'da juma aksiyasi!\n\n"
+    "🏷 Barcha taomlarga {pct}% dan boshlab chegirma 🔥\n"
+    "Ba'zi taomlarda chegirma bundan ham katta.\n\n"
+    "🚚 Yetkazib berish bepul\n"
+    "🍽 Bugungi menyuni ko'rib, hoziroq buyurtma bering 👇\n\n"
+    "⏳ Aksiya faqat bugun, juma kuni amal qiladi."
+)
+
+def _mark_friday(key):
+    """Bugun shu ish bajarilganini settings'ga yozadi (qayta ishga tushsa takrorlanmasin)."""
+    with DATA_LOCK:
+        s = load_settings()
+        f = s.get("friday_log") or {}
+        f[key] = _today_str()
+        s["friday_log"] = f
+        save_settings(s)
+
+def _friday_done(key):
+    return ((load_settings().get("friday_log") or {}).get(key)) == _today_str()
+
+def send_friday_announcement():
+    disc = get_discount()
+    text = FRIDAY_TEXT.format(pct=disc["percent"])
+    if FRIDAY_CHANNEL:
+        try:
+            kb = None
+            u = bot_username()
+            if u:
+                kb = types.InlineKeyboardMarkup()
+                kb.add(types.InlineKeyboardButton("🛍 Buyurtma berish", url=f"https://t.me/{u}"))
+            bot.send_message(FRIDAY_CHANNEL, text, reply_markup=kb)
+        except Exception as e:
+            print(f"Kanalga juma e'loni ketmadi: {e}")
+            try:
+                bot.send_message(OWNER_CHAT_ID, f"⚠️ Kanalga juma e'loni ketmadi: {e}\n"
+                                                "Bot kanalda admin ekanini tekshiring.")
+            except Exception:
+                pass
+    run_broadcast(OWNER_CHAT_ID, text)
+
+def friday_scheduler():
+    """Juma aksiyasi: adminlarga xabar, ertalab mijozlar va kanalga e'lon, shanba tunda yakun xabari."""
+    while True:
+        try:
+            now = datetime.now(TIMEZONE)
+            disc = get_discount()
+            if now.weekday() == 4 and disc["auto"]:
+                if disc["active"] and not _friday_done("admin_on"):
+                    _mark_friday("admin_on")
+                    for a in load_admin_ids():
+                        try:
+                            bot.send_message(a, f"🤖 Bugun juma — aksiya avtomatik yoqildi (−{disc['percent']}%).\n"
+                                                f"Bugunga o'chirish: /aksiya off")
+                        except Exception:
+                            pass
+                # ertalabki e'lon: soati kelganda, bot qayta yongan bo'lsa ham 4 soat ichida yetkazadi
+                if (disc["active"] and FRIDAY_ANNOUNCE_HOUR <= now.hour < FRIDAY_ANNOUNCE_HOUR + 4
+                        and not _friday_done("announce")):
+                    _mark_friday("announce")
+                    threading.Thread(target=send_friday_announcement, daemon=True).start()
+            if now.weekday() == 5 and disc["auto"] and now.hour < 6 and not _friday_done("admin_off"):
+                _mark_friday("admin_off")
+                for a in load_admin_ids():
+                    try:
+                        bot.send_message(a, "🏷 Juma aksiyasi tugadi — narxlar odatiyga qaytdi.")
+                    except Exception:
+                        pass
+        except Exception as e:
+            print(f"Juma jadvali xatosi: {e}")
+        time.sleep(30)
+
+# ---------- ish boshida bot yopiq qolsa egaga eslatma ----------
+
+OPEN_REMINDER_WINDOW_MIN = 180   # ochilish vaqtidan keyin shu daqiqa ichida (bot qayta yongan bo'lsa ham) yuboriladi
+
+OPEN_REMINDER_TEXT = (
+    "Assalomu alaykum! ☀️\n"
+    "Soat {open} bo'ldi, ish vaqti boshlandi, lekin bot hali yopiq turibdi.\n\n"
+    "Bugun dam olyapsizmi? Agar ishlasak, pastdagi tugma bilan yoqib qo'ying 👇\n"
+    "(yoki /ochiq)"
+)
+
+def _open_reminder_due(now, open_hhmm):
+    """Hozir ochilish vaqtidan keyingi oynadami (yarim tundan oshsa ham to'g'ri hisoblaydi)."""
+    if not valid_hhmm(open_hhmm):
+        return False
+    cur = now.hour * 60 + now.minute
+    diff = (cur - _minutes(open_hhmm)) % 1440
+    return diff < OPEN_REMINDER_WINDOW_MIN
+
+def open_reminder_scheduler():
+    """Ochilish vaqti kelganda bot qo'lda yopiq turgan bo'lsa, egaga kuniga bir marta muloyim eslatma."""
+    while True:
+        try:
+            h = get_hours()
+            now = datetime.now(TIMEZONE)
+            if OWNER_CHAT_ID and h["closed_today"] and _open_reminder_due(now, h["open"]):
+                # bugungi ochilish vaqtidan keyin ataylab yopilgan bo'lsa, eslatma kerak emas
+                opened_at = (now - timedelta(minutes=(now.hour * 60 + now.minute - _minutes(h["open"])) % 1440)
+                             ).replace(second=0, microsecond=0)
+                closed_at = ((load_settings().get("hours") or {}).get("closed_at"))
+                try:
+                    closed_after_open = bool(closed_at) and datetime.fromisoformat(closed_at) >= opened_at
+                except Exception:
+                    closed_after_open = False
+                if closed_after_open:
+                    time.sleep(30)
+                    continue
+                with DATA_LOCK:
+                    s = load_settings()
+                    already = s.get("open_reminder_date") == _today_str()
+                    if not already:
+                        s["open_reminder_date"] = _today_str()
+                        save_settings(s)
+                if not already:
+                    kb = types.InlineKeyboardMarkup()
+                    kb.add(types.InlineKeyboardButton("🟢 Botni ochish", callback_data="hours:open"))
+                    bot.send_message(OWNER_CHAT_ID, OPEN_REMINDER_TEXT.format(open=h["open"]), reply_markup=kb)
+        except Exception as e:
+            print(f"Ochilish eslatmasi xatosi: {e}")
+        time.sleep(30)
+
+@bot.callback_query_handler(func=lambda c: c.data == "hours:open")
+def cb_hours_open(call):
+    if not is_owner(call.message.chat.id):
+        bot.answer_callback_query(call.id)
+        return
+    set_hours(closed_today=False)
+    st = shop_status()
+    extra = "" if st["open"] else f"\n\n⚠️ Lekin jadval bo'yicha hozir yopiq ({st['open_time']}–{st['close_time']})."
+    bot.answer_callback_query(call.id, "Bot ochildi")
+    try:
+        bot.edit_message_text("🟢 Bot ochildi — buyurtmalar qabul qilinadi. Barakali kun bo'lsin!" + extra,
+                              call.message.chat.id, call.message.message_id)
+    except Exception:
+        bot.send_message(call.message.chat.id, "🟢 Bot ochildi — buyurtmalar qabul qilinadi." + extra)
 
 def daily_report_scheduler():
     """Har kuni 00:00 da (TIMEZONE bo'yicha) o'tgan kunning hisobotini yuboradi."""
@@ -10128,6 +10322,8 @@ if __name__ == "__main__":
     threading.Thread(target=run_bot_polling, daemon=True).start()
     threading.Thread(target=daily_report_scheduler, daemon=True).start()
     threading.Thread(target=winback_scheduler, daemon=True).start()
+    threading.Thread(target=friday_scheduler, daemon=True).start()
+    threading.Thread(target=open_reminder_scheduler, daemon=True).start()
     if ig_enabled():
         threading.Thread(target=ig_token_refresher, daemon=True).start()
     port = int(os.environ.get("PORT", 8080))
