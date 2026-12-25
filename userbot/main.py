@@ -20,6 +20,7 @@ Railway o'zgaruvchilari:
   TIMEZONE              — ixtiyoriy, standart Asia/Riyadh
 """
 import asyncio
+import copy
 import hmac
 import html
 import json
@@ -33,7 +34,8 @@ from zoneinfo import ZoneInfo
 from aiohttp import web
 from telethon import TelegramClient, events, errors, utils
 from telethon.sessions import StringSession
-from telethon.tl.types import Channel, Chat
+from telethon.tl.functions.messages import SendMultiMediaRequest
+from telethon.tl.types import Channel, Chat, InputSingleMedia
 
 API_ID = int(os.environ.get("API_ID", "0") or 0)
 API_HASH = os.environ.get("API_HASH", "")
@@ -289,12 +291,70 @@ async def get_menu_msg(breakfast=False):
     return await client.get_messages("me", ids=m["msg_id"])
 
 
+TAG_RE = re.compile(r"^\s*#(menyu|nonushta)\b[ \t]*\n?", re.IGNORECASE)
+
+
+def utf16_len(t):
+    return len(t.encode("utf-16-le")) // 2
+
+
+def clean_caption(m):
+    """Xabar matni va formatlari (qalin, havola, Premium emoji). #menyu/#nonushta olib tashlanadi,
+    formatlarning joyi shunga qarab suriladi."""
+    text = m.message or ""
+    ents = list(m.entities or [])
+    mt = TAG_RE.match(text)
+    if not mt:
+        return text, ents
+    cut = utf16_len(text[:mt.end()])
+    out = []
+    for e in ents:
+        end = e.offset + e.length
+        if end <= cut:
+            continue                      # #menyu so'zining o'z belgisi
+        e = copy.copy(e)
+        start = max(e.offset, cut)
+        e.length = end - start
+        e.offset = start - cut
+        out.append(e)
+    return text[mt.end():], out
+
+
+def has_media(m):
+    return bool(m.media) and not getattr(m, "web_preview", None)
+
+
+async def album_of(msg):
+    """Menyu albom bo'lsa, undagi hamma rasm/videolarni tartib bilan qaytaradi."""
+    gid = getattr(msg, "grouped_id", None)
+    if not gid:
+        return [msg]
+    ids = list(range(max(1, msg.id - 10), msg.id + 11))
+    around = await client.get_messages("me", ids=ids)
+    items = [m for m in around if m and getattr(m, "grouped_id", None) == gid and has_media(m)]
+    items.sort(key=lambda m: m.id)
+    return items or [msg]
+
+
 async def send_menu(target, msg):
-    text = strip_tag(msg.text)
-    if msg.media and not getattr(msg, "web_preview", None):
-        await client.send_file(target, msg.media, caption=text or None)
+    items = await album_of(msg)
+    if len(items) > 1:
+        peer = await client.get_input_entity(target)
+        multi = []
+        for m in items:
+            text, ents = clean_caption(m)
+            multi.append(InputSingleMedia(
+                media=utils.get_input_media(m.media), message=text,
+                random_id=random.randrange(-2 ** 63, 2 ** 63), entities=ents or None))
+        await client(SendMultiMediaRequest(peer=peer, multi_media=multi))
+        return
+    text, ents = clean_caption(msg)
+    if has_media(msg):
+        await client.send_file(target, msg.media, caption=text, formatting_entities=ents,
+                               parse_mode=None)
     else:
-        await client.send_message(target, text, link_preview=False)
+        await client.send_message(target, text, formatting_entities=ents, parse_mode=None,
+                                  link_preview=False)
 
 
 def next_slot_text(breakfast=None):
@@ -396,8 +456,11 @@ async def on_saved(event):
             d = day_state(STATE)
             save_state(STATE)
         nxt = next_slot_text(False)
+        await asyncio.sleep(2)            # albomning qolgan rasmlari ham kelib olsin
+        n_items = len(await album_of(msg)) if has_media(msg) else 0
         await event.reply(
-            f"✅ Bugungi asosiy menyu saqlandi. {len(STATE['groups'])} ta guruhga tashlanadi.\n"
+            f"✅ Bugungi asosiy menyu saqlandi{f' ({n_items} ta rasm/video)' if n_items else ''}. "
+            f"{len(STATE['groups'])} ta guruhga tashlanadi.\n"
             f"Keyingi vaqt: {nxt or 'bugun vaqt qolmadi'}\n"
             "Ko'rinishini tekshirish: #sinov")
         return
@@ -412,8 +475,10 @@ async def on_saved(event):
             STATE["breakfast"] = {"msg_id": msg.id}
             save_state(STATE)
         nxt = next_slot_text(True)
+        await asyncio.sleep(2)
+        n_items = len(await album_of(msg)) if has_media(msg) else 0
         await event.reply(
-            f"✅ Nonushta menyusi saqlandi. Har kuni {', '.join(BREAKFAST_SLOTS)} da "
+            f"✅ Nonushta menyusi saqlandi{f' ({n_items} ta rasm/video)' if n_items else ''}. Har kuni {', '.join(BREAKFAST_SLOTS)} da "
             f"{len(STATE['groups'])} ta guruhga tashlanadi, yangisini yubormaguningizcha.\n"
             f"Keyingi nonushta vaqti: {nxt or 'ertaga'}\n"
             "Ko'rinishini tekshirish: #sinov nonushta")
