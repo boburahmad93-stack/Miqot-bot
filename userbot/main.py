@@ -1,0 +1,595 @@
+"""
+Miqot Food — e'lon guruhlariga kunlik menyuni egasining o'z akkauntidan tashlovchi.
+
+Qanday ishlaydi:
+  * Egasi "Saqlangan xabarlar"ga izohi #menyu bilan boshlanadigan rasm/matn yuboradi.
+  * Dastur shu menyuni tanlangan guruhlarga jadval bo'yicha (Riyadh vaqti) tashlaydi,
+    har guruh orasida 1-2 daqiqa tanaffus qiladi.
+  * Boshqaruv faqat Saqlangan xabarlar orqali (#yordam). Guruhlarda hech qachon buyruqqa
+    javob bermaydi.
+
+Kirish: bir martalik veb-sahifa (LOGIN_PASSWORD bilan himoyalangan). Telegram kodi va
+ikki bosqichli parol faqat shu sahifaga yoziladi; sessiya DATA_DIR dagi faylda saqlanadi.
+
+Railway o'zgaruvchilari:
+  API_ID, API_HASH      — my.telegram.org dan
+  LOGIN_PASSWORD        — kirish sahifasini ochadigan parol (o'zingiz o'ylab topasiz)
+  DATA_DIR              — volume yo'li (masalan /data)
+  SLOTS                 — ixtiyoriy, standart "06:20,11:30,12:30,15:30,17:00,21:00"
+  PAUSE_MIN, PAUSE_MAX  — ixtiyoriy, guruhlar orasidagi tanaffus soniyada (standart 60 va 120)
+  TIMEZONE              — ixtiyoriy, standart Asia/Riyadh
+"""
+import asyncio
+import hmac
+import html
+import json
+import os
+import random
+import re
+import time
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from aiohttp import web
+from telethon import TelegramClient, events, errors, utils
+from telethon.sessions import StringSession
+from telethon.tl.types import Channel, Chat
+
+API_ID = int(os.environ.get("API_ID", "0") or 0)
+API_HASH = os.environ.get("API_HASH", "")
+LOGIN_PASSWORD = os.environ.get("LOGIN_PASSWORD", "")
+DATA_DIR = os.environ.get("DATA_DIR", ".")
+TZ = ZoneInfo(os.environ.get("TIMEZONE", "Asia/Riyadh"))
+SLOTS = [s.strip() for s in os.environ.get(
+    "SLOTS", "06:20,11:30,12:30,15:30,17:00,21:00").split(",") if s.strip()]
+PAUSE_MIN = int(os.environ.get("PAUSE_MIN", "60"))
+PAUSE_MAX = int(os.environ.get("PAUSE_MAX", "120"))
+PORT = int(os.environ.get("PORT", "8080"))
+
+os.makedirs(DATA_DIR, exist_ok=True)
+SESSION_FILE = os.path.join(DATA_DIR, "session.txt")
+STATE_FILE = os.path.join(DATA_DIR, "state.json")
+
+DEVICE = dict(device_model="Miqot avto-e'lon", system_version="server", app_version="1.0")
+
+
+def now():
+    return datetime.now(TZ)
+
+
+def today_str():
+    return now().strftime("%Y-%m-%d")
+
+
+def slot_dt(day, hhmm):
+    h, m = map(int, hhmm.split(":"))
+    return datetime(day.year, day.month, day.day, h, m, tzinfo=TZ)
+
+
+# ---------------- holat (volume'da saqlanadi) ----------------
+
+def load_state():
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            st = json.load(f)
+    except Exception:
+        st = {}
+    st.setdefault("groups", {})        # id(str) -> nom
+    st.setdefault("listing", {})       # oxirgi #guruhlar ro'yxati: raqam(str) -> {"id","title"}
+    st.setdefault("menu", None)        # {"date","msg_id"}
+    st.setdefault("day", {})           # {"date","stopped","slots":{hhmm:[gid,...]},"fails":{gid:sabab},"sent":n,"reported","no_menu_told"}
+    return st
+
+
+def save_state(st):
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, STATE_FILE)
+
+
+def day_state(st):
+    d = st.get("day") or {}
+    if d.get("date") != today_str():
+        d = {"date": today_str(), "stopped": False, "slots": {}, "fails": {}, "sent": 0,
+             "reported": False, "no_menu_told": False}
+        st["day"] = d
+    return d
+
+
+STATE = load_state()
+STATE_LOCK = asyncio.Lock()
+
+
+# ---------------- sessiya ----------------
+
+def read_session():
+    try:
+        with open(SESSION_FILE, encoding="utf-8") as f:
+            return f.read().strip()
+    except Exception:
+        return ""
+
+
+def write_session(s):
+    with open(SESSION_FILE, "w", encoding="utf-8") as f:
+        f.write(s)
+    try:
+        os.chmod(SESSION_FILE, 0o600)
+    except Exception:
+        pass
+
+
+client = None          # ishlayotgan TelegramClient (kirgandan keyin)
+login = {"client": None, "phone": None, "hash": None, "need_2fa": False}
+fails = {"n": 0, "until": 0}
+
+
+# ---------------- kirish sahifasi ----------------
+
+PAGE = """<!doctype html><html lang="uz"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Miqot avto-e'lon</title>
+<style>body{{font-family:-apple-system,system-ui,sans-serif;background:#0f1b3d;color:#fff;
+max-width:420px;margin:40px auto;padding:0 16px}}h2{{color:#e6b84c}}
+input,button{{width:100%;box-sizing:border-box;font-size:18px;padding:12px;margin:8px 0;border-radius:10px;border:0}}
+button{{background:#e6b84c;color:#0f1b3d;font-weight:700}}.m{{background:#1c2b55;padding:12px;border-radius:10px}}</style>
+</head><body><h2>Miqot avto-e'lon</h2>{body}</body></html>"""
+
+
+def page(body):
+    return web.Response(text=PAGE.format(body=body), content_type="text/html")
+
+
+def form(fields, note=""):
+    inputs = "".join(
+        f'<input name="{n}" type="{t}" placeholder="{html.escape(p)}" autocomplete="off" required>'
+        for n, t, p in fields)
+    return page((f'<p class="m">{note}</p>' if note else "") +
+                f'<form method="post">{inputs}<button>Davom etish</button></form>')
+
+
+def pw_ok(given):
+    if not LOGIN_PASSWORD:
+        return False
+    return hmac.compare_digest(given.encode(), LOGIN_PASSWORD.encode())
+
+
+async def h_index(request):
+    if client is not None:
+        return page('<p class="m">✅ Akkaunt ulangan. Dastur ishlayapti.<br><br>'
+                    "Boshqarish: Telegram'dagi Saqlangan xabarlarga <b>#yordam</b> deb yozing.</p>")
+    if not API_ID or not API_HASH or not LOGIN_PASSWORD:
+        return page('<p class="m">Railway o\'zgaruvchilari to\'liq emas: API_ID, API_HASH va '
+                    "LOGIN_PASSWORD kerak.</p>")
+    if login["need_2fa"]:
+        return form([("pw", "password", "Kirish sahifasi paroli"),
+                     ("twofa", "password", "Telegram ikki bosqichli parolingiz")],
+                    "Akkauntingizda ikki bosqichli parol bor.")
+    if login["hash"]:
+        return form([("pw", "password", "Kirish sahifasi paroli"),
+                     ("code", "text", "Telegram yuborgan kod")],
+                    "Telegram ilovangizga kod keldi. Shu yerga yozing.")
+    return form([("pw", "password", "Kirish sahifasi paroli"),
+                 ("phone", "tel", "Telefon raqami (+966...)")])
+
+
+async def h_post(request):
+    global client
+    if client is not None:
+        raise web.HTTPFound("/")
+    if time.time() < fails["until"]:
+        return page('<p class="m">Ko\'p marta xato parol kiritildi. 15 daqiqadan keyin urinib ko\'ring.</p>')
+    data = await request.post()
+    if not pw_ok(data.get("pw", "")):
+        fails["n"] += 1
+        if fails["n"] >= 5:
+            fails["n"], fails["until"] = 0, time.time() + 900
+        return page('<p class="m">Kirish sahifasi paroli noto\'g\'ri. <a href="/" style="color:#e6b84c">Qaytish</a></p>')
+    fails["n"] = 0
+    try:
+        if login["need_2fa"]:
+            c = login["client"]
+            await c.sign_in(password=data.get("twofa", ""))
+            return await finish_login()
+        if login["hash"]:
+            c = login["client"]
+            code = re.sub(r"\D", "", data.get("code", ""))
+            try:
+                await c.sign_in(phone=login["phone"], code=code, phone_code_hash=login["hash"])
+            except errors.SessionPasswordNeededError:
+                login["need_2fa"] = True
+                raise web.HTTPFound("/")
+            return await finish_login()
+        phone = re.sub(r"[^\d+]", "", data.get("phone", ""))
+        c = TelegramClient(StringSession(), API_ID, API_HASH, **DEVICE)
+        await c.connect()
+        sent = await c.send_code_request(phone)
+        login.update(client=c, phone=phone, hash=sent.phone_code_hash, need_2fa=False)
+        raise web.HTTPFound("/")
+    except web.HTTPException:
+        raise
+    except (errors.PhoneCodeInvalidError, errors.PasswordHashInvalidError):
+        return page('<p class="m">Kod yoki parol noto\'g\'ri. <a href="/" style="color:#e6b84c">Qaytadan</a></p>')
+    except errors.PhoneCodeExpiredError:
+        await reset_login()
+        return page('<p class="m">Kodning muddati o\'tdi. <a href="/" style="color:#e6b84c">Boshidan boshlash</a></p>')
+    except Exception as e:
+        await reset_login()
+        return page(f'<p class="m">Xato: {html.escape(type(e).__name__)}. '
+                    '<a href="/" style="color:#e6b84c">Boshidan boshlash</a></p>')
+
+
+async def reset_login():
+    c = login.get("client")
+    login.update(client=None, phone=None, hash=None, need_2fa=False)
+    if c:
+        try:
+            await c.disconnect()
+        except Exception:
+            pass
+
+
+async def finish_login():
+    c = login["client"]
+    write_session(c.session.save())
+    login.update(client=None, phone=None, hash=None, need_2fa=False)
+    await start_client(c)
+    await c.send_message("me", "✅ Miqot avto-e'lon ulandi.\n\n" + HELP)
+    raise web.HTTPFound("/")
+
+
+async def h_health(request):
+    return web.Response(text="ok")
+
+
+# ---------------- Telegram tomoni ----------------
+
+HELP = (
+    "📋 Buyruqlar (shu Saqlangan xabarlarga yozing):\n\n"
+    "#menyu — rasmning izohini yoki matnni shu so'z bilan boshlang. Bugungi menyu bo'ladi.\n"
+    "#guruhlar — siz a'zo guruhlar raqam bilan chiqadi (✅ = tanlangan)\n"
+    "#qosh 1 3 5 — shu raqamli guruhlarni ro'yxatga qo'shish\n"
+    "#olib 3 — guruhni ro'yxatdan olish\n"
+    "#sinov — menyuni shu yerga namuna qilib yuboradi\n"
+    "#sinov 4 — menyuni hozir 4-raqamli chatga bir marta yuboradi\n"
+    "#holat — bugungi holat\n"
+    "#toxta — bugun boshqa tashlamaydi\n"
+    "#davom — bugun yana davom etadi\n\n"
+    f"Vaqtlar: {', '.join(SLOTS)} (Riyadh). Guruhlar orasida {PAUSE_MIN // 60}-{PAUSE_MAX // 60} daqiqa tanaffus."
+)
+
+
+def strip_tag(text):
+    return re.sub(r"^\s*#menyu\b[ \t]*\n?", "", text or "", flags=re.IGNORECASE)
+
+
+async def get_menu_msg():
+    m = STATE.get("menu")
+    if not m or m.get("date") != today_str():
+        return None
+    msg = await client.get_messages("me", ids=m["msg_id"])
+    return msg
+
+
+async def send_menu(target, msg):
+    text = strip_tag(msg.text)
+    if msg.media and not getattr(msg, "web_preview", None):
+        await client.send_file(target, msg.media, caption=text or None)
+    else:
+        await client.send_message(target, text, link_preview=False)
+
+
+def next_slot_text():
+    d = STATE["day"]
+    n = now()
+    for s in SLOTS:
+        if s not in d["slots"] and slot_dt(n, s) > n - timedelta(minutes=1):
+            return s
+    return None
+
+
+async def cmd_listing(event):
+    rows, i = [], 0
+    listing = {}
+    async for dlg in client.iter_dialogs():
+        ent = dlg.entity
+        is_group = isinstance(ent, Chat) or (isinstance(ent, Channel) and ent.megagroup)
+        if not is_group or getattr(ent, "left", False):
+            continue
+        i += 1
+        gid = str(utils.get_peer_id(ent))
+        listing[str(i)] = {"id": gid, "title": dlg.name}
+        mark = "✅" if gid in STATE["groups"] else "▫️"
+        rows.append(f"{i}. {mark} {dlg.name}")
+    async with STATE_LOCK:
+        STATE["listing"] = listing
+        save_state(STATE)
+    if not rows:
+        await event.reply("Siz a'zo bo'lgan guruh topilmadi.")
+        return
+    head = f"Guruhlar ({len(STATE['groups'])} ta tanlangan). Qo'shish: #qosh 1 3, olish: #olib 2\n\n"
+    text = head
+    for r in rows:
+        if len(text) + len(r) > 3800:
+            await event.reply(text)
+            text = ""
+        text += r + "\n"
+    await event.reply(text)
+
+
+def numbers(arg):
+    return [x for x in re.findall(r"\d+", arg)]
+
+
+async def cmd_add_remove(event, arg, add):
+    if not STATE["listing"]:
+        await event.reply("Avval #guruhlar deb yozing, keyin raqam bilan tanlang.")
+        return
+    done, bad = [], []
+    async with STATE_LOCK:
+        for n in numbers(arg):
+            item = STATE["listing"].get(n)
+            if not item:
+                bad.append(n)
+                continue
+            if add:
+                STATE["groups"][item["id"]] = item["title"]
+            else:
+                STATE["groups"].pop(item["id"], None)
+            done.append(item["title"])
+        save_state(STATE)
+    word = "qo'shildi" if add else "olib tashlandi"
+    msg = (f"✅ {word}: " + ", ".join(done)) if done else "Hech narsa o'zgarmadi."
+    if bad:
+        msg += f"\nBunday raqam yo'q: {', '.join(bad)}"
+    msg += f"\nJami tanlangan: {len(STATE['groups'])} ta"
+    await event.reply(msg)
+
+
+async def cmd_status(event):
+    async with STATE_LOCK:
+        d = day_state(STATE)
+        save_state(STATE)
+    menu = "bor ✅" if (STATE.get("menu") or {}).get("date") == today_str() else "yo'q ❌"
+    nxt = next_slot_text()
+    lines = [f"📊 Bugun ({today_str()})",
+             f"Menyu: {menu}",
+             f"Guruhlar: {len(STATE['groups'])} ta",
+             f"Tashlangan xabarlar: {d['sent']} ta",
+             f"Holat: {'⏸ to‘xtatilgan' if d['stopped'] else '▶️ ishlayapti'}",
+             f"Keyingi vaqt: {nxt or 'bugun qolmadi'}"]
+    if d["fails"]:
+        lines.append(f"Qabul qilmagan guruhlar: {len(d['fails'])} ta")
+    await event.reply("\n".join(lines))
+
+
+async def on_saved(event):
+    """Faqat Saqlangan xabarlardagi (o'zingizga) yozuvlar."""
+    msg = event.message
+    text = (msg.raw_text or "").strip()
+    low = text.lower()
+    if low.startswith("#menyu"):
+        async with STATE_LOCK:
+            STATE["menu"] = {"date": today_str(), "msg_id": msg.id}
+            d = day_state(STATE)
+            save_state(STATE)
+        nxt = next_slot_text()
+        await event.reply(
+            f"✅ Bugungi menyu saqlandi. {len(STATE['groups'])} ta guruhga tashlanadi.\n"
+            f"Keyingi vaqt: {nxt or 'bugun vaqt qolmadi'}\n"
+            "Ko'rinishini tekshirish: #sinov")
+        return
+    if low.startswith("#guruhlar"):
+        await cmd_listing(event)
+    elif low.startswith("#qosh"):
+        await cmd_add_remove(event, text[5:], True)
+    elif low.startswith("#olib"):
+        await cmd_add_remove(event, text[5:], False)
+    elif low.startswith("#holat"):
+        await cmd_status(event)
+    elif low.startswith("#toxta") or low.startswith("#to'xta"):
+        async with STATE_LOCK:
+            day_state(STATE)["stopped"] = True
+            save_state(STATE)
+        await event.reply("⏸ Bugun boshqa tashlanmaydi. Ertaga o'zi davom etadi. Qayta yoqish: #davom")
+    elif low.startswith("#davom"):
+        async with STATE_LOCK:
+            day_state(STATE)["stopped"] = False
+            save_state(STATE)
+        await event.reply(f"▶️ Davom etadi. Keyingi vaqt: {next_slot_text() or 'bugun qolmadi'}")
+    elif low.startswith("#sinov"):
+        menu = await get_menu_msg()
+        if not menu:
+            await event.reply("Bugungi menyu yo'q. Avval #menyu bilan yuboring.")
+            return
+        nums = numbers(text)
+        if not nums:
+            await send_menu("me", menu)
+            return
+        item = STATE["listing"].get(nums[0])
+        if not item:
+            await event.reply("Bunday raqam yo'q. Avval #guruhlar deb yozing.")
+            return
+        try:
+            await send_menu(int(item["id"]), menu)
+            await event.reply(f"✅ Sinov yuborildi: {item['title']}")
+        except Exception as e:
+            await event.reply(f"❌ Yuborilmadi ({item['title']}): {reason(e)}")
+    elif low.startswith("#yordam") or low.startswith("#help"):
+        await event.reply(HELP)
+
+
+def reason(e):
+    if isinstance(e, errors.SlowModeWaitError):
+        return f"guruhda sekin rejim ({e.seconds} soniya)"
+    if isinstance(e, (errors.ChatWriteForbiddenError, errors.ChatAdminRequiredError)):
+        return "guruhga yozish taqiqlangan"
+    if isinstance(e, (errors.UserBannedInChannelError,)):
+        return "akkaunt bu guruhda bloklangan"
+    if isinstance(e, errors.ChannelPrivateError):
+        return "guruhdan chiqarilgansiz yoki guruh yopiq"
+    if isinstance(e, errors.FloodWaitError):
+        return f"Telegram kutishni so'radi ({e.seconds} soniya)"
+    if isinstance(e, errors.ChatSendMediaForbiddenError):
+        return "guruhda rasm yuborish taqiqlangan"
+    return type(e).__name__
+
+
+async def run_slot(slot, menu):
+    """Bitta vaqt aylanishi: tanlangan guruhlarga birma-bir, orasida tanaffus."""
+    gids = list(STATE["groups"].keys())
+    random.shuffle(gids)
+    try:
+        await client.get_dialogs()
+    except Exception as e:
+        print(f"Dialoglarni yangilab bo'lmadi: {e!r}")
+    first = True
+    for gid in gids:
+        async with STATE_LOCK:
+            d = day_state(STATE)
+            if d["stopped"] or gid not in STATE["groups"]:
+                if d["stopped"]:
+                    return
+                continue
+            if gid in d["slots"].get(slot, []):
+                continue
+        if not first:
+            await asyncio.sleep(random.randint(PAUSE_MIN, PAUSE_MAX))
+        first = False
+        err = None
+        try:
+            await send_menu(int(gid), menu)
+        except errors.FloodWaitError as e:
+            if e.seconds <= 600:
+                await asyncio.sleep(e.seconds + 5)
+                try:
+                    await send_menu(int(gid), menu)
+                except Exception as e2:
+                    err = e2
+            else:
+                err = e
+        except Exception as e:
+            err = e
+        async with STATE_LOCK:
+            d = day_state(STATE)
+            d["slots"].setdefault(slot, []).append(gid)
+            if err is None:
+                d["sent"] += 1
+            else:
+                d["fails"][gid] = f"{STATE['groups'].get(gid, gid)}: {reason(err)}"
+                print(f"[{slot}] {gid} yuborilmadi: {err!r}")
+            save_state(STATE)
+
+
+async def scheduler():
+    while True:
+        try:
+            await tick()
+        except Exception as e:
+            print(f"Jadval xatosi: {e!r}")
+        await asyncio.sleep(20)
+
+
+async def tick():
+    if client is None:
+        return
+    n = now()
+    async with STATE_LOCK:
+        d = day_state(STATE)
+        save_state(STATE)
+    if d["stopped"]:
+        return
+    due = [s for s in SLOTS if slot_dt(n, s) <= n]
+    if not due:
+        return
+    menu_ok = (STATE.get("menu") or {}).get("date") == today_str()
+    if not menu_ok:
+        if not d["no_menu_told"] and STATE["groups"]:
+            async with STATE_LOCK:
+                day_state(STATE)["no_menu_told"] = True
+                save_state(STATE)
+            await client.send_message("me", "ℹ️ Bugun menyu yuborilmagan, guruhlarga hech narsa "
+                                            "tashlanmadi. #menyu bilan yuborsangiz, darhol tashlay boshlaydi.")
+        return
+    # O'tib ketgan vaqtlar: eng oxirgisi bajariladi, undan oldingilari o'tkazib yuboriladi
+    latest = due[-1]
+    for s in due[:-1]:
+        if s not in d["slots"]:
+            async with STATE_LOCK:
+                day_state(STATE)["slots"].setdefault(s, [])
+                save_state(STATE)
+    done_ids = set(d["slots"].get(latest, []))
+    if set(STATE["groups"]) - done_ids:
+        menu = await get_menu_msg()
+        if menu is None:
+            return
+        await run_slot(latest, menu)
+    if latest == SLOTS[-1]:
+        await maybe_report()
+
+
+async def maybe_report():
+    async with STATE_LOCK:
+        d = day_state(STATE)
+        if d["reported"]:
+            return
+        d["reported"] = True
+        save_state(STATE)
+    lines = [f"📊 Bugungi hisobot ({today_str()})",
+             f"Tashlangan xabarlar: {d['sent']} ta, {len(STATE['groups'])} ta guruhga"]
+    if d["fails"]:
+        lines.append("\n❌ Qabul qilmaganlar:")
+        lines += [f"• {v}" for v in d["fails"].values()]
+    await client.send_message("me", "\n".join(lines))
+
+
+async def start_client(c):
+    global client
+    client = c
+    me = await c.get_me()
+    await c.get_dialogs()   # guruhlarni tanib olish uchun (StringSession ularni saqlamaydi)
+
+    @c.on(events.NewMessage(chats=me.id, outgoing=True))
+    async def _saved(event):
+        if event.chat_id != me.id:
+            return
+        try:
+            await on_saved(event)
+        except Exception as e:
+            print(f"Buyruq xatosi: {e!r}")
+            try:
+                await event.reply(f"Xato: {type(e).__name__}")
+            except Exception:
+                pass
+
+    print(f"Ulandi: {me.first_name} ({me.id})")
+
+
+async def main():
+    app = web.Application()
+    app.router.add_get("/", h_index)
+    app.router.add_post("/", h_post)
+    app.router.add_get("/health", h_health)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", PORT).start()
+    print(f"Kirish sahifasi {PORT}-portda")
+
+    sess = read_session()
+    if sess and API_ID and API_HASH:
+        c = TelegramClient(StringSession(sess), API_ID, API_HASH, **DEVICE)
+        await c.connect()
+        if await c.is_user_authorized():
+            await start_client(c)
+        else:
+            print("Sessiya eskirgan — kirish sahifasidan qayta ulaning.")
+            await c.disconnect()
+    else:
+        print("Akkaunt hali ulanmagan — kirish sahifasini oching.")
+
+    await scheduler()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
