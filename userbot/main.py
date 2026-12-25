@@ -42,6 +42,8 @@ DATA_DIR = os.environ.get("DATA_DIR", ".")
 TZ = ZoneInfo(os.environ.get("TIMEZONE", "Asia/Riyadh"))
 SLOTS = [s.strip() for s in os.environ.get(
     "SLOTS", "06:20,11:30,12:30,15:30,17:00,21:00").split(",") if s.strip()]
+BREAKFAST_SLOTS = [s.strip() for s in os.environ.get(
+    "BREAKFAST_SLOTS", "06:20").split(",") if s.strip()]   # bu vaqtlarda faqat nonushta menyusi
 PAUSE_MIN = int(os.environ.get("PAUSE_MIN", "60"))
 PAUSE_MAX = int(os.environ.get("PAUSE_MAX", "120"))
 PORT = int(os.environ.get("PORT", "8080"))
@@ -76,7 +78,8 @@ def load_state():
         st = {}
     st.setdefault("groups", {})        # id(str) -> nom
     st.setdefault("listing", {})       # oxirgi #guruhlar ro'yxati: raqam(str) -> {"id","title"}
-    st.setdefault("menu", None)        # {"date","msg_id"}
+    st.setdefault("menu", None)        # {"date","msg_id"} — asosiy menyu, faqat o'sha kuni
+    st.setdefault("breakfast", None)   # {"msg_id"} — nonushta, yangisi kelguncha har kuni
     st.setdefault("day", {})           # {"date","stopped","slots":{hhmm:[gid,...]},"fails":{gid:sabab},"sent":n,"reported","no_menu_told"}
     return st
 
@@ -247,29 +250,43 @@ async def h_health(request):
 
 HELP = (
     "📋 Buyruqlar (shu Saqlangan xabarlarga yozing):\n\n"
-    "#menyu — rasmning izohini yoki matnni shu so'z bilan boshlang. Bugungi menyu bo'ladi.\n"
+    "#menyu — rasmning izohini yoki matnni shu so'z bilan boshlang. Bugungi asosiy menyu bo'ladi.\n"
+    "#nonushta — xuddi shunday, nonushta menyusi. Faqat nonushta vaqtida tashlanadi va "
+    "yangisini yubormaguningizcha har kuni qayta ishlatiladi.\n"
+    "#nonushta_ochir — nonushta menyusini o'chiradi (ertalab hech narsa ketmaydi)\n"
     "#guruhlar — siz a'zo guruhlar raqam bilan chiqadi (✅ = tanlangan)\n"
     "#qosh 1 3 5 — shu raqamli guruhlarni ro'yxatga qo'shish\n"
     "#olib 3 — guruhni ro'yxatdan olish\n"
-    "#sinov — menyuni shu yerga namuna qilib yuboradi\n"
-    "#sinov 4 — menyuni hozir 4-raqamli chatga bir marta yuboradi\n"
+    "#sinov — asosiy menyuni shu yerga namuna qilib yuboradi\n"
+    "#sinov nonushta — nonushta menyusini namuna qilib yuboradi\n"
+    "#sinov 4 — menyuni hozir 4-raqamli chatga bir marta yuboradi (#sinov nonushta 4 ham bo'ladi)\n"
     "#holat — bugungi holat\n"
     "#toxta — bugun boshqa tashlamaydi\n"
     "#davom — bugun yana davom etadi\n\n"
-    f"Vaqtlar: {', '.join(SLOTS)} (Riyadh). Guruhlar orasida {PAUSE_MIN // 60}-{PAUSE_MAX // 60} daqiqa tanaffus."
+    f"Nonushta vaqti: {', '.join(BREAKFAST_SLOTS)}. Asosiy menyu: "
+    f"{', '.join(s for s in SLOTS if s not in BREAKFAST_SLOTS)} (Riyadh). Guruhlar orasida {PAUSE_MIN // 60}-{PAUSE_MAX // 60} daqiqa tanaffus."
 )
 
 
 def strip_tag(text):
-    return re.sub(r"^\s*#menyu\b[ \t]*\n?", "", text or "", flags=re.IGNORECASE)
+    return re.sub(r"^\s*#(menyu|nonushta)\b[ \t]*\n?", "", text or "", flags=re.IGNORECASE)
 
 
-async def get_menu_msg():
-    m = STATE.get("menu")
-    if not m or m.get("date") != today_str():
+def is_breakfast(slot):
+    return slot in BREAKFAST_SLOTS
+
+
+def menu_ready(breakfast):
+    if breakfast:
+        return bool(STATE.get("breakfast"))
+    return (STATE.get("menu") or {}).get("date") == today_str()
+
+
+async def get_menu_msg(breakfast=False):
+    if not menu_ready(breakfast):
         return None
-    msg = await client.get_messages("me", ids=m["msg_id"])
-    return msg
+    m = STATE["breakfast"] if breakfast else STATE["menu"]
+    return await client.get_messages("me", ids=m["msg_id"])
 
 
 async def send_menu(target, msg):
@@ -280,10 +297,12 @@ async def send_menu(target, msg):
         await client.send_message(target, text, link_preview=False)
 
 
-def next_slot_text():
+def next_slot_text(breakfast=None):
     d = STATE["day"]
     n = now()
     for s in SLOTS:
+        if breakfast is not None and is_breakfast(s) != breakfast:
+            continue
         if s not in d["slots"] and slot_dt(n, s) > n - timedelta(minutes=1):
             return s
     return None
@@ -351,10 +370,12 @@ async def cmd_status(event):
     async with STATE_LOCK:
         d = day_state(STATE)
         save_state(STATE)
-    menu = "bor ✅" if (STATE.get("menu") or {}).get("date") == today_str() else "yo'q ❌"
+    menu = "bor ✅" if menu_ready(False) else "yo'q ❌"
+    bf = "bor ✅" if menu_ready(True) else "yo'q ❌"
     nxt = next_slot_text()
     lines = [f"📊 Bugun ({today_str()})",
-             f"Menyu: {menu}",
+             f"Asosiy menyu: {menu}",
+             f"Nonushta menyusi: {bf}",
              f"Guruhlar: {len(STATE['groups'])} ta",
              f"Tashlangan xabarlar: {d['sent']} ta",
              f"Holat: {'⏸ to‘xtatilgan' if d['stopped'] else '▶️ ishlayapti'}",
@@ -374,11 +395,28 @@ async def on_saved(event):
             STATE["menu"] = {"date": today_str(), "msg_id": msg.id}
             d = day_state(STATE)
             save_state(STATE)
-        nxt = next_slot_text()
+        nxt = next_slot_text(False)
         await event.reply(
-            f"✅ Bugungi menyu saqlandi. {len(STATE['groups'])} ta guruhga tashlanadi.\n"
+            f"✅ Bugungi asosiy menyu saqlandi. {len(STATE['groups'])} ta guruhga tashlanadi.\n"
             f"Keyingi vaqt: {nxt or 'bugun vaqt qolmadi'}\n"
             "Ko'rinishini tekshirish: #sinov")
+        return
+    if low.startswith("#nonushta_ochir") or low.startswith("#nonushta ochir"):
+        async with STATE_LOCK:
+            STATE["breakfast"] = None
+            save_state(STATE)
+        await event.reply("🗑 Nonushta menyusi o'chirildi. Ertalab guruhlarga hech narsa ketmaydi.")
+        return
+    if low.startswith("#nonushta"):
+        async with STATE_LOCK:
+            STATE["breakfast"] = {"msg_id": msg.id}
+            save_state(STATE)
+        nxt = next_slot_text(True)
+        await event.reply(
+            f"✅ Nonushta menyusi saqlandi. Har kuni {', '.join(BREAKFAST_SLOTS)} da "
+            f"{len(STATE['groups'])} ta guruhga tashlanadi, yangisini yubormaguningizcha.\n"
+            f"Keyingi nonushta vaqti: {nxt or 'ertaga'}\n"
+            "Ko'rinishini tekshirish: #sinov nonushta")
         return
     if low.startswith("#guruhlar"):
         await cmd_listing(event)
@@ -399,9 +437,11 @@ async def on_saved(event):
             save_state(STATE)
         await event.reply(f"▶️ Davom etadi. Keyingi vaqt: {next_slot_text() or 'bugun qolmadi'}")
     elif low.startswith("#sinov"):
-        menu = await get_menu_msg()
+        bf = "nonushta" in low
+        menu = await get_menu_msg(bf)
         if not menu:
-            await event.reply("Bugungi menyu yo'q. Avval #menyu bilan yuboring.")
+            await event.reply("Nonushta menyusi yo'q. Avval #nonushta bilan yuboring." if bf
+                              else "Bugungi menyu yo'q. Avval #menyu bilan yuboring.")
             return
         nums = numbers(text)
         if not nums:
@@ -503,15 +543,6 @@ async def tick():
     due = [s for s in SLOTS if slot_dt(n, s) <= n]
     if not due:
         return
-    menu_ok = (STATE.get("menu") or {}).get("date") == today_str()
-    if not menu_ok:
-        if not d["no_menu_told"] and STATE["groups"]:
-            async with STATE_LOCK:
-                day_state(STATE)["no_menu_told"] = True
-                save_state(STATE)
-            await client.send_message("me", "ℹ️ Bugun menyu yuborilmagan, guruhlarga hech narsa "
-                                            "tashlanmadi. #menyu bilan yuborsangiz, darhol tashlay boshlaydi.")
-        return
     # O'tib ketgan vaqtlar: eng oxirgisi bajariladi, undan oldingilari o'tkazib yuboriladi
     latest = due[-1]
     for s in due[:-1]:
@@ -519,9 +550,22 @@ async def tick():
             async with STATE_LOCK:
                 day_state(STATE)["slots"].setdefault(s, [])
                 save_state(STATE)
+    bf = is_breakfast(latest)
+    if bf and n - slot_dt(n, latest) > timedelta(minutes=90):
+        return   # nonushta vaqti ancha o'tib ketgan — kech tashlanmaydi
+    if not menu_ready(bf):
+        if not bf and not d["no_menu_told"] and STATE["groups"]:
+            async with STATE_LOCK:
+                day_state(STATE)["no_menu_told"] = True
+                save_state(STATE)
+            await client.send_message("me", "ℹ️ Bugun asosiy menyu yuborilmagan, guruhlarga hech narsa "
+                                            "tashlanmadi. #menyu bilan yuborsangiz, darhol tashlay boshlaydi.")
+        if latest == SLOTS[-1]:
+            await maybe_report()
+        return
     done_ids = set(d["slots"].get(latest, []))
     if set(STATE["groups"]) - done_ids:
-        menu = await get_menu_msg()
+        menu = await get_menu_msg(bf)
         if menu is None:
             return
         await run_slot(latest, menu)
