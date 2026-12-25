@@ -1183,7 +1183,17 @@ def set_builder_min(value):
         save_settings(s)
 
 FRIDAY_DEFAULT_PERCENT = 17
-FRIDAY_ANNOUNCE_HOUR = int(os.environ.get("FRIDAY_ANNOUNCE_HOUR", "8"))   # juma e'loni soati (Riyadh)
+def _parse_hhmm(v, default=(6, 30)):
+    try:
+        h, m = str(v).strip().split(":")
+        h, m = int(h), int(m)
+        if 0 <= h < 24 and 0 <= m < 60:
+            return h, m
+    except Exception:
+        pass
+    return default
+
+FRIDAY_ANNOUNCE_TIME = _parse_hhmm(os.environ.get("FRIDAY_ANNOUNCE_TIME", "06:30"))   # juma e'loni vaqti (Riyadh), "HH:MM"
 FRIDAY_CHANNEL = os.environ.get("FRIDAY_CHANNEL", "@miqotfood").strip()   # juma e'loni chiqadigan kanal; bo'sh qoldirilsa kanalga yuborilmaydi
 
 def _today_str():
@@ -9037,12 +9047,14 @@ def cmd_yesterday_report(message):
     bot.send_message(message.chat.id, build_daily_report_text(yday))
 
 FRIDAY_TEXT = (
-    "🎉 Bugun JUMA — Miqot Food'da juma aksiyasi!\n\n"
-    "🏷 Barcha taomlarga {pct}% dan boshlab chegirma 🔥\n"
-    "Ba'zi taomlarda chegirma bundan ham katta.\n\n"
+    "🤲 Jumaning xayru barakoti sizga bo'lsin!\n\n"
+    "🎉 Bugun Miqot Food'da JUMA AKSIYASI!\n\n"
+    "🔥 Barcha taomlarga {pct}% dan boshlab chegirma\n"
     "🚚 Yetkazib berish bepul\n"
-    "🍽 Bugungi menyuni ko'rib, hoziroq buyurtma bering 👇\n\n"
-    "⏳ Aksiya faqat bugun, juma kuni amal qiladi."
+    "🍲 Halol, uydagidek lazzatli taomlar eshigingizgacha\n\n"
+    "📲 Buyurtmani botimiz orqali bering\n"
+    "⏳ Aksiya faqat bugun!\n\n"
+    "Miqot Food: halol, lazzatli, barakali ne'mat"
 )
 
 def _mark_friday(key):
@@ -9093,7 +9105,9 @@ def friday_scheduler():
                         except Exception:
                             pass
                 # ertalabki e'lon: soati kelganda, bot qayta yongan bo'lsa ham 4 soat ichida yetkazadi
-                if (disc["active"] and FRIDAY_ANNOUNCE_HOUR <= now.hour < FRIDAY_ANNOUNCE_HOUR + 4
+                start_min = FRIDAY_ANNOUNCE_TIME[0] * 60 + FRIDAY_ANNOUNCE_TIME[1]
+                now_min = now.hour * 60 + now.minute
+                if (disc["active"] and start_min <= now_min < start_min + 240
                         and not _friday_done("announce")):
                     _mark_friday("announce")
                     threading.Thread(target=send_friday_announcement, daemon=True).start()
