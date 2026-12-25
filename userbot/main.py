@@ -31,6 +31,7 @@ import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+import aiohttp
 from aiohttp import web
 from telethon import TelegramClient, events, errors, utils
 from telethon.sessions import StringSession
@@ -49,6 +50,9 @@ BREAKFAST_SLOTS = [s.strip() for s in os.environ.get(
 PAUSE_MIN = int(os.environ.get("PAUSE_MIN", "60"))
 PAUSE_MAX = int(os.environ.get("PAUSE_MAX", "120"))
 PORT = int(os.environ.get("PORT", "8080"))
+BOT_API_URL = os.environ.get("BOT_API_URL", "").rstrip("/")   # Miqot botning manzili (sanoq uchun)
+STATS_KEY = os.environ.get("STATS_KEY", "")
+LINK_TEXT = os.environ.get("LINK_TEXT", "🛍 Buyurtma berish:")
 
 os.makedirs(DATA_DIR, exist_ok=True)
 SESSION_FILE = os.path.join(DATA_DIR, "session.txt")
@@ -81,6 +85,8 @@ def load_state():
     st.setdefault("groups", {})        # id(str) -> nom
     st.setdefault("listing", {})       # oxirgi #guruhlar ro'yxati: raqam(str) -> {"id","title"}
     st.setdefault("menu", None)        # {"date","msg_id"} — asosiy menyu, faqat o'sha kuni
+    st.setdefault("tags", {})          # guruh id -> havola belgisi (g1, g2, ...)
+    st.setdefault("nolink", [])        # havola qo'shilmaydigan guruhlar
     st.setdefault("breakfast", None)   # {"msg_id"} — nonushta, yangisi kelguncha har kuni
     st.setdefault("day", {})           # {"date","stopped","slots":{hhmm:[gid,...]},"fails":{gid:sabab},"sent":n,"reported","no_menu_told"}
     return st
@@ -263,6 +269,9 @@ HELP = (
     "#sinov nonushta — nonushta menyusini namuna qilib yuboradi\n"
     "#sinov 4 — menyuni hozir 4-raqamli chatga bir marta yuboradi (#sinov nonushta 4 ham bo'ladi)\n"
     "#holat — bugungi holat\n"
+    "#hisobot — qaysi guruhdan nechta odam botga kirdi va buyurtma berdi\n"
+    "#havolasiz 3 — 3-guruhga havolasiz yuborish (havola taqiqlangan guruhlar uchun)\n"
+    "#havolali 3 — havolani qaytarish\n"
     "#toxta — bugun boshqa tashlamaydi\n"
     "#davom — bugun yana davom etadi\n\n"
     f"Nonushta vaqti: {', '.join(BREAKFAST_SLOTS)}. Asosiy menyu: "
@@ -336,19 +345,91 @@ async def album_of(msg):
     return items or [msg]
 
 
-async def send_menu(target, msg):
+_bot_name = {"v": os.environ.get("BOT_USERNAME", "").lstrip("@")}
+
+
+async def fetch_stats():
+    """Miqot botdan havola belgilari bo'yicha sanoqni oladi. Bo'lmasa None."""
+    if not BOT_API_URL or not STATS_KEY:
+        return None
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as sess:
+            async with sess.get(f"{BOT_API_URL}/api/manba", params={"key": STATS_KEY}) as r:
+                if r.status != 200:
+                    print(f"Sanoq olinmadi: HTTP {r.status}")
+                    return None
+                data = await r.json()
+        if data.get("bot"):
+            _bot_name["v"] = data["bot"]
+        return data
+    except Exception as e:
+        print(f"Sanoq olinmadi: {e!r}")
+        return None
+
+
+async def bot_name():
+    if not _bot_name["v"]:
+        await fetch_stats()
+    return _bot_name["v"]
+
+
+def tag_of(gid):
+    """Har guruhning doimiy belgisi: g1, g2, ... (yangi guruhga yangi raqam)."""
+    tags = STATE["tags"]
+    if gid not in tags:
+        used = {int(t[1:]) for t in tags.values() if t[1:].isdigit()}
+        n = 1
+        while n in used:
+            n += 1
+        tags[gid] = f"g{n}"
+    return tags[gid]
+
+
+async def link_for(gid):
+    """Shu guruh uchun botga olib boradigan havola (yoki None)."""
+    if gid in STATE["nolink"]:
+        return None
+    name = await bot_name()
+    if not name:
+        return None
+    async with STATE_LOCK:
+        tag = tag_of(gid)
+        save_state(STATE)
+    return f"https://t.me/{name}?start={tag}"
+
+
+def add_link(text, link):
+    if not link:
+        return text
+    return (text.rstrip() + "\n\n" if text.strip() else "") + f"{LINK_TEXT} {link}"
+
+
+async def send_menu(target, msg, link=None):
+    try:
+        await _send_menu(target, msg, link)
+    except (errors.MediaCaptionTooLongError, errors.MessageTooLongError):
+        if not link:
+            raise
+        await _send_menu(target, msg, None)   # izoh juda uzun — havolasiz yuboramiz
+
+
+async def _send_menu(target, msg, link=None):
     items = await album_of(msg)
     if len(items) > 1:
         peer = await client.get_input_entity(target)
         multi = []
-        for m in items:
+        cap_i = next((i for i, m in enumerate(items) if (m.message or "").strip()), 0)
+        for i, m in enumerate(items):
             text, ents = clean_caption(m)
+            if i == cap_i:
+                text = add_link(text, link)
             multi.append(InputSingleMedia(
                 media=utils.get_input_media(m.media), message=text,
                 random_id=random.randrange(-2 ** 63, 2 ** 63), entities=ents or None))
         await client(SendMultiMediaRequest(peer=peer, multi_media=multi))
         return
     text, ents = clean_caption(msg)
+    text = add_link(text, link)
     if has_media(msg):
         await client.send_file(target, msg.media, caption=text, formatting_entities=ents,
                                parse_mode=None)
@@ -380,7 +461,8 @@ async def cmd_listing(event):
         gid = str(utils.get_peer_id(ent))
         listing[str(i)] = {"id": gid, "title": dlg.name}
         mark = "✅" if gid in STATE["groups"] else "▫️"
-        rows.append(f"{i}. {mark} {dlg.name}")
+        nl = " 🚫havolasiz" if gid in STATE["nolink"] and gid in STATE["groups"] else ""
+        rows.append(f"{i}. {mark} {dlg.name}{nl}")
     async with STATE_LOCK:
         STATE["listing"] = listing
         save_state(STATE)
@@ -414,6 +496,7 @@ async def cmd_add_remove(event, arg, add):
                 continue
             if add:
                 STATE["groups"][item["id"]] = item["title"]
+                tag_of(item["id"])
             else:
                 STATE["groups"].pop(item["id"], None)
             done.append(item["title"])
@@ -483,6 +566,30 @@ async def on_saved(event):
             f"Keyingi nonushta vaqti: {nxt or 'ertaga'}\n"
             "Ko'rinishini tekshirish: #sinov nonushta")
         return
+    if low.startswith("#hisobot"):
+        txt = await group_stats_text()
+        await event.reply(txt or "Hisobotni olib bo'lmadi: Miqot bot bilan aloqa yo'q yoki guruh tanlanmagan.")
+        return
+    if low.startswith("#havolasiz") or low.startswith("#havolali"):
+        off = low.startswith("#havolasiz")
+        if not STATE["listing"]:
+            await event.reply("Avval #guruhlar deb yozing, keyin raqam bilan tanlang.")
+            return
+        done = []
+        async with STATE_LOCK:
+            for n in numbers(text):
+                item = STATE["listing"].get(n)
+                if not item:
+                    continue
+                if off and item["id"] not in STATE["nolink"]:
+                    STATE["nolink"].append(item["id"])
+                if not off and item["id"] in STATE["nolink"]:
+                    STATE["nolink"].remove(item["id"])
+                done.append(item["title"])
+            save_state(STATE)
+        await event.reply(("🚫 Havolasiz yuboriladi: " if off else "🔗 Havola bilan yuboriladi: ")
+                          + (", ".join(done) or "hech narsa o'zgarmadi"))
+        return
     if low.startswith("#guruhlar"):
         await cmd_listing(event)
     elif low.startswith("#qosh"):
@@ -510,14 +617,16 @@ async def on_saved(event):
             return
         nums = numbers(text)
         if not nums:
-            await send_menu("me", menu)
+            name = await bot_name()
+            sample = f"https://t.me/{name}?start=sinov" if name else None
+            await send_menu("me", menu, sample)
             return
         item = STATE["listing"].get(nums[0])
         if not item:
             await event.reply("Bunday raqam yo'q. Avval #guruhlar deb yozing.")
             return
         try:
-            await send_menu(int(item["id"]), menu)
+            await send_menu(int(item["id"]), menu, await link_for(item["id"]))
             await event.reply(f"✅ Sinov yuborildi: {item['title']}")
         except Exception as e:
             await event.reply(f"❌ Yuborilmadi ({item['title']}): {reason(e)}")
@@ -563,13 +672,14 @@ async def run_slot(slot, menu):
             await asyncio.sleep(random.randint(PAUSE_MIN, PAUSE_MAX))
         first = False
         err = None
+        link = await link_for(gid)
         try:
-            await send_menu(int(gid), menu)
+            await send_menu(int(gid), menu, link)
         except errors.FloodWaitError as e:
             if e.seconds <= 600:
                 await asyncio.sleep(e.seconds + 5)
                 try:
-                    await send_menu(int(gid), menu)
+                    await send_menu(int(gid), menu, link)
                 except Exception as e2:
                     err = e2
             else:
@@ -650,7 +760,39 @@ async def maybe_report():
     if d["fails"]:
         lines.append("\n❌ Qabul qilmaganlar:")
         lines += [f"• {v}" for v in d["fails"].values()]
+    stats_text = await group_stats_text(top=5)
+    if stats_text:
+        lines.append("\n" + stats_text)
     await client.send_message("me", "\n".join(lines))
+
+
+async def group_stats_text(top=None):
+    """Guruhlar bo'yicha: havoladan nechta odam kirdi, nechtasi buyurtma berdi."""
+    data = await fetch_stats()
+    if data is None:
+        return None
+    src = data.get("src") or {}
+    rows = []
+    for gid, title in STATE["groups"].items():
+        tag = STATE["tags"].get(gid)
+        st = src.get(tag, {}) if tag else {}
+        rows.append((st.get("orders", 0), st.get("users", 0), st.get("buyers", 0), title,
+                     gid in STATE["nolink"]))
+    if not rows:
+        return None
+    rows.sort(key=lambda r: (-r[0], -r[1], r[3]))
+    shown = rows[:top] if top else rows
+    lines = ["👥 Guruhlar bo'yicha (havola orqali birinchi marta kelganlar):"]
+    for orders, users, buyers, title, nolink in shown:
+        if nolink:
+            lines.append(f"• {title}: havolasiz, sanab bo'lmaydi")
+        elif users == 0:
+            lines.append(f"• {title}: hali hech kim kirmadi")
+        else:
+            lines.append(f"• {title}: {users} kishi kirdi, {buyers} tasi buyurtma berdi ({orders} ta buyurtma)")
+    if top and len(rows) > top:
+        lines.append(f"…va yana {len(rows) - top} ta guruh. Hammasi: #hisobot")
+    return "\n".join(lines)
 
 
 async def start_client(c):

@@ -8746,25 +8746,66 @@ def cmd_invite_link(message):
     bot.send_message(message.chat.id, txt, parse_mode="Markdown",
                      disable_web_page_preview=True)
 
+STATS_KEY = os.environ.get("STATS_KEY", "")
+
+def src_stats():
+    """Har bir havola belgisi (src) bo'yicha: nechta mijoz kirdi, nechtasi buyurtma berdi,
+    nechta buyurtma va qancha summa. Faqat havola orqali birinchi marta kelganlar hisoblanadi,
+    buyurtmalar esa o'sha kelgan paytdan keyingilari (bekor qilinganlar kirmaydi)."""
+    users = load_users()
+    stats, by_user = {}, {}
+    for uid, rec in users.items():
+        src = rec.get("src")
+        if not src:
+            continue
+        st = stats.setdefault(src, {"users": 0, "buyers": 0, "orders": 0, "total": 0.0})
+        st["users"] += 1
+        by_user[str(uid)] = (src, rec.get("src_at") or 0)
+    buyers = set()
+    for o in load_orders():
+        if is_cancelled(o):
+            continue
+        uid = str(o.get("user_id") or "")
+        if uid not in by_user:
+            continue
+        src, at = by_user[uid]
+        if (o.get("created_at") or 0) < at:
+            continue
+        st = stats[src]
+        st["orders"] += 1
+        st["total"] = money(st["total"] + (o.get("total") or 0))
+        buyers.add((src, uid))
+    for src, _uid in buyers:
+        stats[src]["buyers"] += 1
+    return stats
+
+@app.route("/api/manba")
+def api_src_stats():
+    """avto-e'lon dasturi uchun: havola belgilari bo'yicha sanoq. STATS_KEY bilan himoyalangan."""
+    key = request.args.get("key", "")
+    if not STATS_KEY or not hmac.compare_digest(key.encode(), STATS_KEY.encode()):
+        return jsonify({"error": "forbidden"}), 403
+    return jsonify({"bot": bot_username(), "src": src_stats()})
+
 @bot.message_handler(commands=["havola_hisobot", "link_report"])
 def cmd_invite_report(message):
-    """Qaysi havola orqali nechta mijoz kelgan."""
+    """Qaysi havola orqali nechta mijoz kelgan va nechta buyurtma bergan."""
     if not is_owner(message.chat.id):
         return
-    sanoq = {}
-    for rec in load_users().values():
-        s = rec.get("src")
-        if s:
-            sanoq[s] = sanoq.get(s, 0) + 1
-    if not sanoq:
+    stats = src_stats()
+    if not stats:
         bot.send_message(message.chat.id,
             "Hozircha havola orqali kelgan mijoz yo\u2018q.\n"
             "Havolani olish: /havola")
         return
-    satrlar = [f"  {k} \u2014 {v} ta" for k, v in sorted(sanoq.items(), key=lambda x: -x[1])]
+    satrlar = [f"  {k} \u2014 {v['users']} ta kirdi, {v['buyers']} tasi buyurtma berdi "
+               f"({v['orders']} ta buyurtma)"
+               for k, v in sorted(stats.items(), key=lambda x: (-x[1]['orders'], -x[1]['users']))]
     bot.send_message(message.chat.id,
         "\U0001F517 Havola orqali kelgan mijozlar\n\n" + "\n".join(satrlar) +
-        f"\n\nJami: {sum(sanoq.values())} ta")
+        f"\n\nJami: {sum(v['users'] for v in stats.values())} ta mijoz\n"
+        "g bilan boshlangan belgilar \u2014 e\u2019lon guruhlari "
+        "(nomlari avto-e\u2019londa: #hisobot)")
 
 @bot.message_handler(commands=["oshxona", "kitchen"])
 def cmd_kitchen_link(message):
