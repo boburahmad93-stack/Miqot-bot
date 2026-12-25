@@ -5720,6 +5720,59 @@ KITCHEN_PAGE_HTML = """<!doctype html>
     return out;
   }
 
+  // Printerning o'z shriftida faqat oddiy lotin harflari bor. Kirill, emoji va
+  // boshqa belgilar to'rtburchak bo'lib chiqadi. Shunday qatorni telefonning
+  // shriftida rasm qilib chizamiz — mijoz qanday yozgan bo'lsa, shunday chiqadi.
+  function needsPic(t){ return /[^\\x20-\\x7e]/.test(t); }
+
+  var PIC_FONT = '"Roboto","Noto Sans","Segoe UI",Arial,sans-serif,' +
+                 '"Noto Color Emoji","Apple Color Emoji","Segoe UI Emoji"';
+
+  function textBands(txt, st){
+    var big = (st === 'd' || st === 'db');
+    var bold = (st === 'b' || st === 'db');
+    var W = Math.floor(dots() / 8) * 8;
+    var cell = big ? 24 : 12;              // printer shriftidagi bitta belgi eni
+    var LH = big ? 60 : 30;                // printerdagi qator balandligi
+    var px = big ? 44 : 22;                // harf kattaligi
+    var lead = /^ */.exec(txt)[0].length;  // boshidagi surilish saqlansin
+    var body = txt.slice(lead).replace(/\\s+$/, '');
+    var x0 = Math.min(W - 8, lead * cell);
+    var room = W - x0 - 2;
+
+    var cv = document.createElement('canvas');
+    cv.width = W; cv.height = LH;
+    var cx = cv.getContext('2d');
+    cx.fillStyle = '#fff'; cx.fillRect(0, 0, W, LH);
+    function setFont(n){ cx.font = (bold ? 'bold ' : '') + n + 'px ' + PIC_FONT; }
+    setFont(px);
+    var tw = cx.measureText(body).width;
+    if (tw > room && tw > 0){              // sig'masa biroz kichraytiramiz
+      px = Math.max(12, Math.floor(px * room / tw));
+      setFont(px);
+    }
+    cx.fillStyle = '#000';
+    cx.textBaseline = 'middle';
+    cx.fillText(body, x0, Math.round(LH / 2) + 1);
+
+    var d = cx.getImageData(0, 0, W, LH).data;
+    var bpr = W / 8;
+    var bits = new Uint8Array(bpr * LH);
+    for (var y = 0, p = 0; y < LH; y++){
+      for (var x = 0; x < W; x++, p += 4){
+        var a = d[p+3] / 255;
+        var v = (0.299*d[p] + 0.587*d[p+1] + 0.114*d[p+2]) * a + 255 * (1 - a);
+        if (v < 150) bits[y*bpr + (x >> 3)] |= (0x80 >> (x & 7));
+      }
+    }
+    var hd = new Uint8Array([0x1d, 0x76, 0x30, 0x00,
+                             bpr & 0xff, (bpr >> 8) & 0xff,
+                             LH & 0xff, (LH >> 8) & 0xff]);
+    var one = new Uint8Array(hd.length + bits.length);
+    one.set(hd, 0); one.set(bits, hd.length);
+    return one;
+  }
+
   // blocks — [{t:matn, s:uslub}]. Bir xil uslubdagi qatorlar bitta buyruqqa
   // yig'iladi: har qator uchun alohida yuborish printerni sekinlashtiradi.
   function escposBlocks(blocks, logo, foot){
@@ -5749,8 +5802,17 @@ KITCHEN_PAGE_HTML = """<!doctype html>
         continue;
       }
       var st = (bl.s === 'hr' || !bl.s) ? 'n' : bl.s;
-      if (st !== cur){ flush(); cur = st; }
-      buf.push(txt);
+      var rows = txt.split(String.fromCharCode(10));
+      for (var r = 0; r < rows.length; r++){
+        var row = rows[r];
+        if (needsPic(row)){
+          flush(); cur = null;
+          try{ segs.push(textBands(row, st)); continue; }
+          catch(e){ /* chizib bo'lmasa — oddiy matn bilan chiqaramiz */ }
+        }
+        if (st !== cur){ flush(); cur = st; }
+        buf.push(row);
+      }
     }
     flush();
     segs.push(new Uint8Array([0x1b,0x45,0x00, 0x1d,0x21,0x00]));            // uslubni qaytaramiz
