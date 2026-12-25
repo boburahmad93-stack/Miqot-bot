@@ -4199,7 +4199,7 @@ def cmd_menu_admin(message):
         "Cheklovni olib tashlash: /set_stock id -1\n"
         f"Kategoriya o'zgartirish: /set_category id Kategoriya (masalan: /set_category 1 Ovqatlar)\n"
         f"Kategoriyalar: {', '.join(CATEGORIES)}\n\n"
-        "Hisobot: /report (bugungi), /yesterday_report (kechagi)\n"
+        "Hisobot: /report (bugungi), /yesterday_report (kechagi), /soatlar (buyurtma soatlari)\n"
         "Admin qo'shish: /add_admin id | /remove_admin id | /admins\n"
         "Xodim qo'shish (faqat holat o'zgartira oladi): /add_staff id | /remove_staff id\n"
         "Buyurtmani o'chirish (faqat bugungi): /delete_order kunlik_raqami"
@@ -8296,6 +8296,65 @@ def cmd_report(message):
         return
     today = datetime.now(TIMEZONE).date()
     bot.send_message(message.chat.id, build_daily_report_text(today))
+
+@bot.message_handler(commands=["soatlar", "hours_report"])
+def cmd_soatlar(message):
+    """Oxirgi N kun (standart 30) buyurtmalari qaysi soatlarda tushganini ko'rsatadi.
+    Faqat o'qiydi, hech narsani o'zgartirmaydi. Masalan: /soatlar yoki /soatlar 7"""
+    if not is_owner(message.chat.id):
+        return
+    parts = (message.text or "").split()
+    days = 30
+    if len(parts) > 1:
+        try:
+            days = int(parts[1])
+        except Exception:
+            bot.send_message(message.chat.id, "Masalan: /soatlar yoki /soatlar 7")
+            return
+        if days < 1 or days > 365:
+            bot.send_message(message.chat.id, "1 dan 365 kungacha bo'lsin.")
+            return
+    now = datetime.now(TIMEZONE)
+    since = now.timestamp() - days * 86400
+    hours = [0] * 24
+    friday = [0] * 24
+    total = 0
+    first_ts = None
+    for o in load_orders():
+        ts = o.get("created_at")
+        if not ts or ts < since or is_cancelled(o):
+            continue
+        dt = datetime.fromtimestamp(ts, TIMEZONE)
+        hours[dt.hour] += 1
+        if dt.weekday() == 4:
+            friday[dt.hour] += 1
+        total += 1
+        first_ts = ts if first_ts is None else min(first_ts, ts)
+    if not total:
+        bot.send_message(message.chat.id, f"Oxirgi {days} kunda buyurtma topilmadi.")
+        return
+    peak = max(hours)
+    lines = [f"🕐 Buyurtmalar soatlari — oxirgi {days} kun",
+             f"Jami: {total} ta (bekor qilinganlar kirmadi)"]
+    real_days = (now.timestamp() - first_ts) / 86400
+    if real_days < days - 1:
+        lines.append(f"Eng eski buyurtma {datetime.fromtimestamp(first_ts, TIMEZONE).strftime('%d.%m.%Y')} — "
+                     f"ma'lumot taxminan {max(1, round(real_days))} kunlik.")
+    lines.append("")
+    for h in range(24):
+        if hours[h]:
+            bar = "▇" * max(1, round(hours[h] / peak * 12))
+            lines.append(f"{h:02d}:00  {bar} {hours[h]}")
+    top = sorted(range(24), key=lambda h: hours[h], reverse=True)[:3]
+    top = [h for h in top if hours[h]]
+    lines.append("")
+    lines.append("🔥 Eng gavjum: " + ", ".join(f"{h:02d}:00 ({hours[h]} ta)" for h in top))
+    fri_total = sum(friday)
+    if fri_total:
+        ftop = [h for h in sorted(range(24), key=lambda h: friday[h], reverse=True)[:2] if friday[h]]
+        lines.append(f"🕌 Jumalarda: {fri_total} ta, eng ko'p " +
+                     ", ".join(f"{h:02d}:00" for h in ftop))
+    bot.send_message(message.chat.id, "\n".join(lines))
 
 @bot.message_handler(commands=["yigma", "builder"])
 def cmd_builder_min(message):
