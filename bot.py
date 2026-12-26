@@ -6099,6 +6099,27 @@ KITCHEN_PAGE_HTML = """<!doctype html>
     $('count').textContent = n ? (n + ' ta kutyapti') : '';
   }
 
+  // Server yangi kod bilan qayta ishga tushsa, ochiq turgan sahifa eski kodda
+  // qolib ketadi. O'zi qayta yuklanmaydi (Bluetooth uzilib qoladi) — tepada
+  // ogohlantirish va tugma chiqaramiz.
+  var PAGE_VER = '__VER__';
+  function showUpdate(){
+    if (document.getElementById('updBar')) return;
+    var b = document.createElement('div');
+    b.id = 'updBar';
+    b.style.cssText = 'position:fixed;left:0;right:0;top:0;z-index:9999;background:#c62828;' +
+                      'color:#fff;padding:12px 14px;font:16px sans-serif;text-align:center';
+    b.innerHTML = 'Yangi versiya chiqdi. Cheklar to\u2018g\u2018ri chiqishi uchun ' +
+                  '<b>Yangilash</b>ni bosing, keyin printerni qayta ulang. ';
+    var btn = document.createElement('button');
+    btn.textContent = 'Yangilash';
+    btn.style.cssText = 'margin-left:8px;padding:8px 16px;font:bold 16px sans-serif;' +
+                        'border:0;border-radius:8px;background:#fff;color:#c62828';
+    btn.addEventListener('click', function(){ location.reload(); });
+    b.appendChild(btn);
+    document.body.appendChild(b);
+  }
+
   var offline = 0;
   async function poll(){
     try{
@@ -6110,6 +6131,7 @@ KITCHEN_PAGE_HTML = """<!doctype html>
       }
       offline = 0;
       var data = await r.json();
+      if (data.ver && data.ver !== PAGE_VER) showUpdate();
       var hadLogo = hasLogo;
       hasLogo = !!data.has_logo;
       if (hasLogo && !hadLogo){ buildLogo(dots()).catch(function(){}); }
@@ -8000,7 +8022,8 @@ def api_print_pending():
         })
     out.sort(key=lambda x: x["id"])
     return jsonify({"orders": out, "shop": shop_status(),
-                    "has_logo": os.path.exists(LOGO_PATH)})
+                    "has_logo": os.path.exists(LOGO_PATH),
+                    "ver": APP_VERSION})
 
 @app.route("/api/print/done", methods=["POST"])
 def api_print_done():
