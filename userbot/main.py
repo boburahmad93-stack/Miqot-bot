@@ -47,8 +47,18 @@ SLOTS = [s.strip() for s in os.environ.get(
     "SLOTS", "06:20,11:30,12:30,15:30,17:00,21:00").split(",") if s.strip()]
 BREAKFAST_SLOTS = [s.strip() for s in os.environ.get(
     "BREAKFAST_SLOTS", "06:20").split(",") if s.strip()]   # bu vaqtlarda faqat nonushta menyusi
-AD_SLOTS = [s.strip() for s in os.environ.get(
-    "AD_SLOTS", "10:30,13:30,14:30,16:30,19:30,21:30").split(",") if s.strip()]   # #elon reklamalari vaqtlari
+ENV_AD_SLOTS = [s.strip() for s in os.environ.get(
+    "AD_SLOTS", "12:00,13:00,14:00,14:45,16:00,18:00").split(",") if s.strip()]
+AD_COUNT = int(os.environ.get("AD_COUNT", "6"))            # kuniga nechta reklama vaqti
+AD_EARLIEST = os.environ.get("AD_EARLIEST", "10:30")       # eng erta reklama vaqti
+AD_LATEST = os.environ.get("AD_LATEST", "22:00")           # eng kech reklama vaqti
+AD_MENU_GAP = 20      # menyu vaqtidan kamida shuncha daqiqa uzoq
+AD_GAP = 45           # ikki reklama orasida kamida shuncha daqiqa
+
+
+def ad_slots():
+    """Reklama vaqtlari: haftalik faollik bo'yicha o'zi tanlagani, bo'lmasa Railway'dagi AD_SLOTS."""
+    return STATE.get("ad_slots") or ENV_AD_SLOTS
 AD_LATE_MIN = 60   # reklama vaqtidan bir soatdan ko'p kechiksa, o'tkazib yuboriladi
 PAUSE_MIN = int(os.environ.get("PAUSE_MIN", "60"))
 PAUSE_MAX = int(os.environ.get("PAUSE_MAX", "120"))
@@ -285,7 +295,7 @@ HELP = (
     "#toxta — bugun boshqa tashlamaydi\n"
     "#davom — bugun yana davom etadi\n\n"
     f"Nonushta vaqti: {', '.join(BREAKFAST_SLOTS)}. Asosiy menyu: "
-    f"{', '.join(s for s in SLOTS if s not in BREAKFAST_SLOTS)}. Reklama: {', '.join(AD_SLOTS)} (Riyadh). Guruhlar orasida {PAUSE_MIN // 60}-{PAUSE_MAX // 60} daqiqa tanaffus."
+    f"{', '.join(s for s in SLOTS if s not in BREAKFAST_SLOTS)}. Reklama vaqtlari har hafta guruhlar faolligiga qarab o'zi tanlanadi (#holat da ko'rinadi) (Riyadh). Guruhlar orasida {PAUSE_MIN // 60}-{PAUSE_MAX // 60} daqiqa tanaffus."
 )
 
 
@@ -523,7 +533,7 @@ async def cmd_ads_list(event):
     if not STATE["ads"]:
         await event.reply("Reklama yo'q. Qo'shish: rasm izohini yoki matnni #elon bilan boshlang.")
         return
-    lines = [f"📢 Reklamalar ({len(STATE['ads'])} ta), har kuni {', '.join(AD_SLOTS)} da navbat bilan:"]
+    lines = [f"📢 Reklamalar ({len(STATE['ads'])} ta), har kuni {', '.join(ad_slots())} da navbat bilan:"]
     for i, ad in enumerate(STATE["ads"], 1):
         m = await client.get_messages("me", ids=ad["msg_id"])
         if m is None:
@@ -546,7 +556,7 @@ async def cmd_status(event):
     lines = [f"📊 Bugun ({today_str()})",
              f"Asosiy menyu: {menu}",
              f"Nonushta menyusi: {bf}",
-             f"Reklamalar: {len(STATE['ads'])} ta",
+             f"Reklamalar: {len(STATE['ads'])} ta, vaqtlari: {', '.join(ad_slots())}",
              f"Guruhlar: {len(STATE['groups'])} ta",
              f"Tashlangan xabarlar: {d['sent']} ta",
              f"Holat: {'⏸ to‘xtatilgan' if d['stopped'] else '▶️ ishlayapti'}",
@@ -624,7 +634,7 @@ async def on_saved(event):
         n_items = len(await album_of(msg)) if has_media(msg) else 0
         await event.reply(
             f"📢 Reklama saqlandi{f' ({n_items} ta rasm/video)' if n_items else ''}. "
-            f"Hozir {len(STATE['ads'])} ta reklama bor, har kuni {', '.join(AD_SLOTS)} da "
+            f"Hozir {len(STATE['ads'])} ta reklama bor, har kuni {', '.join(ad_slots())} da "
             f"{len(STATE['groups'])} ta guruhga navbat bilan ketadi (har vaqtda bittasi). "
             "O'chirilmaguncha har kuni takrorlanadi.\n"
             "Ro'yxat: #elonlar · o'chirish: #elon_ochir 1 · ko'rish: #sinov elon 1")
@@ -793,21 +803,21 @@ async def tick():
     await tick_menu()
     await tick_ads()
     n = now()
-    last_all = max(SLOTS + (AD_SLOTS if STATE["ads"] else []))
+    last_all = max(SLOTS + (ad_slots() if STATE["ads"] else []))
     if slot_dt(n, last_all) <= n:
         await maybe_report()
 
 
 async def tick_ads():
     """#elon reklamalari: AD_SLOTS vaqtlarida, reklamalar navbat bilan (har vaqtda bittadan)."""
-    if not STATE["ads"] or not AD_SLOTS:
+    if not STATE["ads"] or not ad_slots():
         return
     n = now()
     async with STATE_LOCK:
         d = day_state(STATE)
     if d["stopped"]:
         return
-    due = [s for s in AD_SLOTS if slot_dt(n, s) <= n]
+    due = [s for s in ad_slots() if slot_dt(n, s) <= n]
     if not due:
         return
     latest = due[-1]
@@ -1006,6 +1016,84 @@ async def activity_once_after_start():
         save_state(STATE)
 
 
+def _mins(hhmm):
+    h, m = map(int, hhmm.split(":"))
+    return h * 60 + m
+
+
+def pick_ad_slots(hour_totals, n=None):
+    """Guruhlar eng faol soatlariga yaqin n ta reklama vaqti: AD_EARLIEST..AD_LATEST oralig'ida,
+    menyu vaqtlaridan AD_MENU_GAP daqiqa, bir-biridan AD_GAP daqiqa uzoq. 15 daqiqalik qadam."""
+    n = n or AD_COUNT
+    menu = [_mins(s) for s in SLOTS]
+    cands = []
+    for t in range(_mins(AD_EARLIEST), _mins(AD_LATEST) + 1, 15):
+        if any(abs(t - m) < AD_MENU_GAP for m in menu):
+            continue
+        cands.append(t)
+    cands.sort(key=lambda t: (-hour_totals[t // 60], t))
+    chosen = []
+    for t in cands:
+        if all(abs(t - c) >= AD_GAP for c in chosen):
+            chosen.append(t)
+        if len(chosen) >= n:
+            break
+    return [f"{t // 60:02d}:{t % 60:02d}" for t in sorted(chosen)]
+
+
+async def ad_auto_update(reply=True):
+    """Selected guruhlarning so'nggi 7 kunlik faolligidan reklama vaqtlarini yangilaydi."""
+    global FAOLLIK_RUNNING
+    if FAOLLIK_RUNNING:
+        return False
+    FAOLLIK_RUNNING = True
+    try:
+        rows = await activity_scan(7)
+    finally:
+        FAOLLIK_RUNNING = False
+    tot = [0] * 24
+    for r in rows:
+        if r["selected"] and not r["error"]:
+            for h, v in enumerate(r["hours"]):
+                tot[h] += v
+    if not sum(tot):
+        print("Reklama vaqtlari: faollik ma'lumoti yo'q, o'zgarmadi")
+        return False
+    new = pick_ad_slots(tot)
+    old = ad_slots()
+    async with STATE_LOCK:
+        STATE["ad_slots"] = new
+        STATE["ad_auto_at"] = now().isoformat()
+        save_state(STATE)
+    print(f"Reklama vaqtlari yangilandi: {old} -> {new}; soatlar={tot}")
+    if reply:
+        top = sorted(range(24), key=lambda h: -tot[h])[:3]
+        await client.send_message("me", (
+            "🕐 Reklama vaqtlari yangilandi (guruhlarning so'nggi 7 kunlik faolligiga qarab):\n"
+            f"{', '.join(new)}\n"
+            f"Eng faol soatlar: {', '.join(f'{h:02d}:00' for h in top)}. "
+            "Har hafta o'zi qayta hisoblaydi."))
+    return True
+
+
+async def ad_auto_loop():
+    """Haftada bir marta (tunda soat 3 da) reklama vaqtlarini faollikka qarab yangilaydi.
+    Hali bir marta ham hisoblanmagan bo'lsa, ishga tushgandan bir necha daqiqa keyin."""
+    await asyncio.sleep(120)
+    while True:
+        try:
+            last = STATE.get("ad_auto_at")
+            due = not last
+            if last:
+                age = now() - datetime.fromisoformat(last)
+                due = age > timedelta(days=6, hours=20) and now().hour == 3
+            if due:
+                await ad_auto_update()
+        except Exception as e:
+            print(f"Reklama vaqtini yangilash xatosi: {e!r}")
+        await asyncio.sleep(600)
+
+
 async def group_stats_text(top=None):
     """Guruhlar bo'yicha: havoladan nechta odam kirdi, nechtasi buyurtma berdi."""
     data = await fetch_stats()
@@ -1062,7 +1150,8 @@ async def start_client(c):
           f"kun={d.get('date')}, yuborilgan={d.get('sent', 0)}, "
           f"vaqtlar={ {k: len(v) for k, v in (d.get('slots') or {}).items()} }, "
           f"xatolar={len(d.get('fails') or {})}, to'xtatilgan={d.get('stopped')}")
-    print(f"Menyu vaqtlari: {SLOTS}; reklama vaqtlari: {AD_SLOTS}")
+    print(f"Menyu vaqtlari: {SLOTS}; reklama vaqtlari: {ad_slots()}")
+    asyncio.create_task(ad_auto_loop())
     asyncio.create_task(activity_once_after_start())
 
 
