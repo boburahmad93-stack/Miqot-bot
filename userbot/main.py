@@ -56,9 +56,15 @@ AD_MENU_GAP = 20      # menyu vaqtidan kamida shuncha daqiqa uzoq
 AD_GAP = 45           # ikki reklama orasida kamida shuncha daqiqa
 
 
+AD_FIXED = [s.strip() for s in os.environ.get(
+    "AD_FIXED", "10:30,19:30,21:30").split(",") if s.strip()]   # har doim turadigan reklama vaqtlari (o'zgarmaydi)
+
+
 def ad_slots():
-    """Reklama vaqtlari: haftalik faollik bo'yicha o'zi tanlagani, bo'lmasa Railway'dagi AD_SLOTS."""
-    return STATE.get("ad_slots") or ENV_AD_SLOTS
+    """Reklama vaqtlari: haftalik faollik bo'yicha o'zi tanlaganlari (yoki Railway'dagi AD_SLOTS)
+    va har doim turadigan AD_FIXED kechki vaqtlar."""
+    auto = STATE.get("ad_slots") or ENV_AD_SLOTS
+    return sorted(set(auto) | set(AD_FIXED), key=_mins)
 AD_LATE_MIN = 60   # reklama vaqtidan bir soatdan ko'p kechiksa, o'tkazib yuboriladi
 PAUSE_MIN = int(os.environ.get("PAUSE_MIN", "60"))
 PAUSE_MAX = int(os.environ.get("PAUSE_MAX", "120"))
@@ -1030,9 +1036,10 @@ def pick_ad_slots(hour_totals, n=None):
             continue
         cands.append(t)
     cands.sort(key=lambda t: (-hour_totals[t // 60], t))
+    fixed = [_mins(s) for s in AD_FIXED]
     chosen = []
     for t in cands:
-        if all(abs(t - c) >= AD_GAP for c in chosen):
+        if all(abs(t - c) >= AD_GAP for c in chosen + fixed):
             chosen.append(t)
         if len(chosen) >= n:
             break
@@ -1057,18 +1064,19 @@ async def ad_auto_update(reply=True):
     if not sum(tot):
         print("Reklama vaqtlari: faollik ma'lumoti yo'q, o'zgarmadi")
         return False
-    new = pick_ad_slots(tot)
     old = ad_slots()
+    new_auto = pick_ad_slots(tot)
     async with STATE_LOCK:
-        STATE["ad_slots"] = new
+        STATE["ad_slots"] = new_auto
         STATE["ad_auto_at"] = now().isoformat()
         save_state(STATE)
+    new = ad_slots()
     print(f"Reklama vaqtlari yangilandi: {old} -> {new}; soatlar={tot}")
     if reply:
         top = sorted(range(24), key=lambda h: -tot[h])[:3]
         await client.send_message("me", (
             "🕐 Reklama vaqtlari yangilandi (guruhlarning so'nggi 7 kunlik faolligiga qarab):\n"
-            f"{', '.join(new)}\n"
+            f"{', '.join(new)} (doimiy {', '.join(AD_FIXED)} o'zgarmaydi)\n"
             f"Eng faol soatlar: {', '.join(f'{h:02d}:00' for h in top)}. "
             "Har hafta o'zi qayta hisoblaydi."))
     return True
