@@ -822,14 +822,12 @@ async def tick_ads():
         return
     latest = due[-1]
     key = f"elon {latest}"
-    for s in due[:-1]:
-        async with STATE_LOCK:
-            day_state(STATE)["slots"].setdefault(f"elon {s}", [])
-            save_state(STATE)
-    started = key in d["slots"]
+    if key in d.get("ad_skipped", []):
+        return
+    started = bool(d["slots"].get(key))
     if not started and n - slot_dt(n, latest) > timedelta(minutes=AD_LATE_MIN):
         async with STATE_LOCK:
-            day_state(STATE)["slots"].setdefault(key, [])
+            day_state(STATE).setdefault("ad_skipped", []).append(key)   # kech qolgan — o'tkazamiz
             save_state(STATE)
         return
     if set(STATE["groups"]) - set(d["slots"].get(key, [])):
