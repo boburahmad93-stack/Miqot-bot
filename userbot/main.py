@@ -47,6 +47,9 @@ SLOTS = [s.strip() for s in os.environ.get(
     "SLOTS", "06:20,11:30,12:30,15:30,17:00,21:00").split(",") if s.strip()]
 BREAKFAST_SLOTS = [s.strip() for s in os.environ.get(
     "BREAKFAST_SLOTS", "06:20").split(",") if s.strip()]   # bu vaqtlarda faqat nonushta menyusi
+AD_SLOTS = [s.strip() for s in os.environ.get(
+    "AD_SLOTS", "14:00,19:30,22:30").split(",") if s.strip()]   # #elon reklamalari vaqtlari
+AD_LATE_MIN = 60   # reklama vaqtidan bir soatdan ko'p kechiksa, o'tkazib yuboriladi
 PAUSE_MIN = int(os.environ.get("PAUSE_MIN", "60"))
 PAUSE_MAX = int(os.environ.get("PAUSE_MAX", "120"))
 PORT = int(os.environ.get("PORT", "8080"))
@@ -87,6 +90,8 @@ def load_state():
     st.setdefault("menu", None)        # {"date","msg_id"} — asosiy menyu, faqat o'sha kuni
     st.setdefault("tags", {})          # guruh id -> havola belgisi (g1, g2, ...)
     st.setdefault("nolink", [])        # havola qo'shilmaydigan guruhlar
+    st.setdefault("ads", [])           # [{"msg_id"}] — #elon reklamalari, o'chirilguncha
+    st.setdefault("ad_next", 0)        # navbatdagi reklama (reklamalar navbat bilan ketadi)
     st.setdefault("breakfast", None)   # {"msg_id"} — nonushta, yangisi kelguncha har kuni
     st.setdefault("day", {})           # {"date","stopped","slots":{hhmm:[gid,...]},"fails":{gid:sabab},"sent":n,"reported","no_menu_told"}
     return st
@@ -262,6 +267,10 @@ HELP = (
     "#nonushta — xuddi shunday, nonushta menyusi. Faqat nonushta vaqtida tashlanadi va "
     "yangisini yubormaguningizcha har kuni qayta ishlatiladi.\n"
     "#nonushta_ochir — nonushta menyusini o'chiradi (ertalab hech narsa ketmaydi)\n"
+    "#elon — rasm izohini yoki matnni shu so'z bilan boshlasangiz, reklama bo'ladi. "
+    "Har kuni reklama vaqtlarida ketadi, o'chirilguncha. Bir nechta bo'lsa, navbat bilan.\n"
+    "#elonlar — reklamalar ro'yxati · #elon_ochir 1 — 1-reklamani o'chirish · "
+    "#sinov elon 1 — ko'rib chiqish\n"
     "#guruhlar — siz a'zo guruhlar raqam bilan chiqadi (✅ = tanlangan)\n"
     "#qosh 1 3 5 — shu raqamli guruhlarni ro'yxatga qo'shish\n"
     "#olib 3 — guruhni ro'yxatdan olish\n"
@@ -275,7 +284,7 @@ HELP = (
     "#toxta — bugun boshqa tashlamaydi\n"
     "#davom — bugun yana davom etadi\n\n"
     f"Nonushta vaqti: {', '.join(BREAKFAST_SLOTS)}. Asosiy menyu: "
-    f"{', '.join(s for s in SLOTS if s not in BREAKFAST_SLOTS)} (Riyadh). Guruhlar orasida {PAUSE_MIN // 60}-{PAUSE_MAX // 60} daqiqa tanaffus."
+    f"{', '.join(s for s in SLOTS if s not in BREAKFAST_SLOTS)}. Reklama: {', '.join(AD_SLOTS)} (Riyadh). Guruhlar orasida {PAUSE_MIN // 60}-{PAUSE_MAX // 60} daqiqa tanaffus."
 )
 
 
@@ -300,7 +309,7 @@ async def get_menu_msg(breakfast=False):
     return await client.get_messages("me", ids=m["msg_id"])
 
 
-TAG_RE = re.compile(r"^\s*#(menyu|nonushta)\b[ \t]*\n?", re.IGNORECASE)
+TAG_RE = re.compile(r"^\s*#(menyu|nonushta|elon|e'lon)(?![\w_])[ \t]*\n?", re.IGNORECASE)
 
 
 def utf16_len(t):
@@ -509,6 +518,23 @@ async def cmd_add_remove(event, arg, add):
     await event.reply(msg)
 
 
+async def cmd_ads_list(event):
+    if not STATE["ads"]:
+        await event.reply("Reklama yo'q. Qo'shish: rasm izohini yoki matnni #elon bilan boshlang.")
+        return
+    lines = [f"📢 Reklamalar ({len(STATE['ads'])} ta), har kuni {', '.join(AD_SLOTS)} da navbat bilan:"]
+    for i, ad in enumerate(STATE["ads"], 1):
+        m = await client.get_messages("me", ids=ad["msg_id"])
+        if m is None:
+            first = "(Saqlangan xabarlardan o'chirilgan)"
+        else:
+            body, _ = clean_caption(m)
+            first = (body.strip().splitlines() or ["(matnsiz rasm)"])[0][:60]
+        lines.append(f"{i}. {first}")
+    lines.append("\nO'chirish: #elon_ochir 1 · hammasi: #elon_ochir hammasi · ko'rish: #sinov elon 1")
+    await event.reply("\n".join(lines))
+
+
 async def cmd_status(event):
     async with STATE_LOCK:
         d = day_state(STATE)
@@ -519,6 +545,7 @@ async def cmd_status(event):
     lines = [f"📊 Bugun ({today_str()})",
              f"Asosiy menyu: {menu}",
              f"Nonushta menyusi: {bf}",
+             f"Reklamalar: {len(STATE['ads'])} ta",
              f"Guruhlar: {len(STATE['groups'])} ta",
              f"Tashlangan xabarlar: {d['sent']} ta",
              f"Holat: {'⏸ to‘xtatilgan' if d['stopped'] else '▶️ ishlayapti'}",
@@ -566,6 +593,41 @@ async def on_saved(event):
             f"Keyingi nonushta vaqti: {nxt or 'ertaga'}\n"
             "Ko'rinishini tekshirish: #sinov nonushta")
         return
+    if low.startswith("#elonlar") or low.startswith("#e'lonlar"):
+        await cmd_ads_list(event)
+        return
+    if low.startswith("#elon_ochir") or low.startswith("#e'lon_ochir"):
+        arg = text.split(None, 1)[1] if len(text.split(None, 1)) > 1 else ""
+        async with STATE_LOCK:
+            if "hammasi" in arg.lower():
+                gone = len(STATE["ads"])
+                STATE["ads"] = []
+            else:
+                idx = sorted({int(x) - 1 for x in numbers(arg)}, reverse=True)
+                gone = 0
+                for i in idx:
+                    if 0 <= i < len(STATE["ads"]):
+                        STATE["ads"].pop(i)
+                        gone += 1
+            save_state(STATE)
+        if gone:
+            await event.reply(f"🗑 {gone} ta reklama o'chirildi. Qoldi: {len(STATE['ads'])} ta. Ro'yxat: #elonlar")
+        else:
+            await event.reply("Qaysi reklamani o'chiray? Masalan: #elon_ochir 1 yoki #elon_ochir hammasi. Ro'yxat: #elonlar")
+        return
+    if re.match(r"^#(elon|e'lon)(?![\w_])", low):
+        async with STATE_LOCK:
+            STATE["ads"].append({"msg_id": msg.id, "date": today_str()})
+            save_state(STATE)
+        await asyncio.sleep(2)
+        n_items = len(await album_of(msg)) if has_media(msg) else 0
+        await event.reply(
+            f"📢 Reklama saqlandi{f' ({n_items} ta rasm/video)' if n_items else ''}. "
+            f"Hozir {len(STATE['ads'])} ta reklama bor, har kuni {', '.join(AD_SLOTS)} da "
+            f"{len(STATE['groups'])} ta guruhga navbat bilan ketadi (har vaqtda bittasi). "
+            "O'chirilmaguncha har kuni takrorlanadi.\n"
+            "Ro'yxat: #elonlar · o'chirish: #elon_ochir 1 · ko'rish: #sinov elon 1")
+        return
     if low.startswith("#hisobot"):
         txt = await group_stats_text()
         await event.reply(txt or "Hisobotni olib bo'lmadi: Miqot bot bilan aloqa yo'q yoki guruh tanlanmagan.")
@@ -609,6 +671,18 @@ async def on_saved(event):
             save_state(STATE)
         await event.reply(f"▶️ Davom etadi. Keyingi vaqt: {next_slot_text() or 'bugun qolmadi'}")
     elif low.startswith("#sinov"):
+        if re.match(r"^#sinov\s+(elon|e'lon)", low):
+            nums = numbers(text)
+            i = int(nums[0]) - 1 if nums else 0
+            if not (0 <= i < len(STATE["ads"])):
+                await event.reply("Bunday reklama yo'q. Ro'yxat: #elonlar")
+                return
+            ad = await client.get_messages("me", ids=STATE["ads"][i]["msg_id"])
+            if ad is None:
+                await event.reply("Bu reklama Saqlangan xabarlardan o'chirilgan. #elon_ochir bilan olib tashlang.")
+                return
+            await send_menu("me", ad)
+            return
         bf = "nonushta" in low
         menu = await get_menu_msg(bf)
         if not menu:
@@ -650,7 +724,7 @@ def reason(e):
     return type(e).__name__
 
 
-async def run_slot(slot, menu):
+async def run_slot(slot, menu, with_link=True):
     """Bitta vaqt aylanishi: tanlangan guruhlarga birma-bir, orasida tanaffus."""
     gids = list(STATE["groups"].keys())
     random.shuffle(gids)
@@ -672,7 +746,7 @@ async def run_slot(slot, menu):
             await asyncio.sleep(random.randint(PAUSE_MIN, PAUSE_MAX))
         first = False
         err = None
-        link = await link_for(gid)
+        link = await link_for(gid) if with_link else None
         try:
             await send_menu(int(gid), menu, link)
         except errors.FloodWaitError as e:
@@ -709,6 +783,55 @@ async def scheduler():
 async def tick():
     if client is None:
         return
+    await tick_menu()
+    await tick_ads()
+    n = now()
+    last_all = max(SLOTS + (AD_SLOTS if STATE["ads"] else []))
+    if slot_dt(n, last_all) <= n:
+        await maybe_report()
+
+
+async def tick_ads():
+    """#elon reklamalari: AD_SLOTS vaqtlarida, reklamalar navbat bilan (har vaqtda bittadan)."""
+    if not STATE["ads"] or not AD_SLOTS:
+        return
+    n = now()
+    async with STATE_LOCK:
+        d = day_state(STATE)
+    if d["stopped"]:
+        return
+    due = [s for s in AD_SLOTS if slot_dt(n, s) <= n]
+    if not due:
+        return
+    latest = due[-1]
+    key = f"elon {latest}"
+    for s in due[:-1]:
+        async with STATE_LOCK:
+            day_state(STATE)["slots"].setdefault(f"elon {s}", [])
+            save_state(STATE)
+    started = key in d["slots"]
+    if not started and n - slot_dt(n, latest) > timedelta(minutes=AD_LATE_MIN):
+        async with STATE_LOCK:
+            day_state(STATE)["slots"].setdefault(key, [])
+            save_state(STATE)
+        return
+    if set(STATE["groups"]) - set(d["slots"].get(key, [])):
+        async with STATE_LOCK:
+            d = day_state(STATE)
+            pick = d.setdefault("ad_pick", {})
+            if key not in pick:                       # shu vaqt uchun reklamani bir marta tanlaymiz
+                i = STATE["ad_next"] % len(STATE["ads"])
+                pick[key] = STATE["ads"][i]["msg_id"]
+                STATE["ad_next"] = i + 1
+            msg_id = pick[key]
+            save_state(STATE)
+        msg = await client.get_messages("me", ids=msg_id)
+        if msg is None:
+            return
+        await run_slot(key, msg, with_link=False)
+
+
+async def tick_menu():
     n = now()
     async with STATE_LOCK:
         d = day_state(STATE)
@@ -735,8 +858,6 @@ async def tick():
                 save_state(STATE)
             await client.send_message("me", "ℹ️ Bugun asosiy menyu yuborilmagan, guruhlarga hech narsa "
                                             "tashlanmadi. #menyu bilan yuborsangiz, darhol tashlay boshlaydi.")
-        if latest == SLOTS[-1]:
-            await maybe_report()
         return
     done_ids = set(d["slots"].get(latest, []))
     if set(STATE["groups"]) - done_ids:
@@ -744,8 +865,6 @@ async def tick():
         if menu is None:
             return
         await run_slot(latest, menu)
-    if latest == SLOTS[-1]:
-        await maybe_report()
 
 
 async def maybe_report():
