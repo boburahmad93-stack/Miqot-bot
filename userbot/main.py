@@ -279,6 +279,7 @@ HELP = (
     "#sinov 4 — menyuni hozir 4-raqamli chatga bir marta yuboradi (#sinov nonushta 4 ham bo'ladi)\n"
     "#holat — bugungi holat\n"
     "#hisobot — qaysi guruhdan nechta odam botga kirdi va buyurtma berdi\n"
+    "#faollik — guruhlar faolligi: a'zolar, so'nggi 7 kunlik xabarlar, faol soatlar (#faollik 14 — 14 kun)\n"
     "#havolasiz 3 — 3-guruhga havolasiz yuborish (havola taqiqlangan guruhlar uchun)\n"
     "#havolali 3 — havolani qaytarish\n"
     "#toxta — bugun boshqa tashlamaydi\n"
@@ -628,6 +629,11 @@ async def on_saved(event):
             "O'chirilmaguncha har kuni takrorlanadi.\n"
             "Ro'yxat: #elonlar · o'chirish: #elon_ochir 1 · ko'rish: #sinov elon 1")
         return
+    if low.startswith("#faollik"):
+        nums = numbers(text)
+        days = min(max(int(nums[0]), 1), 30) if nums else 7
+        asyncio.create_task(run_activity(days, event))
+        return
     if low.startswith("#hisobot"):
         txt = await group_stats_text()
         await event.reply(txt or "Hisobotni olib bo'lmadi: Miqot bot bilan aloqa yo'q yoki guruh tanlanmagan.")
@@ -885,6 +891,120 @@ async def maybe_report():
     await client.send_message("me", "\n".join(lines))
 
 
+FAOLLIK_MAX_MSGS = 2000   # har guruhdan ko'pi bilan shuncha xabar o'qiladi
+FAOLLIK_RUNNING = False
+
+
+async def activity_scan(days=7):
+    """Guruhlar faolligi — faqat o'qiydi, hech narsa yubormaydi. Faqat umumiy sonlar qaytadi."""
+    since = datetime.now(TZ) - timedelta(days=days)
+    out = []
+    async for dlg in client.iter_dialogs():
+        ent = dlg.entity
+        is_group = isinstance(ent, Chat) or (isinstance(ent, Channel) and ent.megagroup)
+        if not is_group or getattr(ent, "left", False):
+            continue
+        gid = str(utils.get_peer_id(ent))
+        row = {"title": dlg.name, "selected": gid in STATE["groups"], "members": None,
+               "msgs": 0, "posters": 0, "hours": [0] * 24, "ours": 0, "replies_to_ours": 0,
+               "views_ours": 0, "capped": False, "error": None}
+        try:
+            row["members"] = (await client.get_participants(ent, limit=0)).total
+        except Exception as e:
+            row["members"] = getattr(ent, "participants_count", None)
+        senders, our_ids, reply_ids = set(), set(), []
+        try:
+            n = 0
+            async for m in client.iter_messages(ent, limit=FAOLLIK_MAX_MSGS, wait_time=0.5):
+                if m.date is None or m.date < since:
+                    break
+                if getattr(m, "action", None):
+                    continue
+                n += 1
+                if m.out:
+                    row["ours"] += 1
+                    our_ids.add(m.id)
+                    row["views_ours"] += m.views or 0
+                    continue
+                row["msgs"] += 1
+                row["hours"][m.date.astimezone(TZ).hour] += 1
+                if m.sender_id:
+                    senders.add(m.sender_id)
+                if m.reply_to and getattr(m.reply_to, "reply_to_msg_id", None):
+                    reply_ids.append(m.reply_to.reply_to_msg_id)
+            row["capped"] = n >= FAOLLIK_MAX_MSGS
+        except Exception as e:
+            row["error"] = reason(e)
+        row["posters"] = len(senders)
+        row["replies_to_ours"] = sum(1 for r in reply_ids if r in our_ids)
+        senders.clear()
+        out.append(row)
+        await asyncio.sleep(1)
+    return out
+
+
+def activity_text(rows, days):
+    rows = sorted(rows, key=lambda r: -r["msgs"])
+    tot = [0] * 24
+    for r in rows:
+        for h, v in enumerate(r["hours"]):
+            tot[h] += v
+    lines = [f"📊 Guruhlar faolligi, so'nggi {days} kun ({len(rows)} ta guruh, ✅ = e'lon ro'yxatida):"]
+    for r in rows:
+        mark = "✅" if r["selected"] else "▫️"
+        mem = f"{r['members']} a'zo" if r["members"] is not None else "a'zo soni noma'lum"
+        if r["error"]:
+            lines.append(f"{mark} {r['title']}: {mem}, xabarlarni o'qib bo'lmadi ({r['error']})")
+            continue
+        top_h = sorted(range(24), key=lambda h: -r["hours"][h])[:3]
+        top_h = [f"{h:02d}" for h in top_h if r["hours"][h]]
+        more = "+" if r["capped"] else ""
+        lines.append(f"{mark} {r['title']}: {mem}, {r['msgs']}{more} xabar, {r['posters']} kishi yozgan"
+                     + (f", faol soatlar {', '.join(top_h)}" if top_h else "")
+                     + f"; bizniki {r['ours']} ta, ularga {r['replies_to_ours']} javob")
+    if sum(tot):
+        mx = max(tot)
+        lines.append("\n🕐 Hamma guruhlar, soat bo'yicha (Riyadh):")
+        for h in range(24):
+            if tot[h]:
+                lines.append(f"{h:02d}: {'▇' * max(1, round(tot[h] * 12 / mx))} {tot[h]}")
+    return "\n".join(lines)
+
+
+async def run_activity(days=7, reply_to=None):
+    global FAOLLIK_RUNNING
+    if FAOLLIK_RUNNING:
+        if reply_to:
+            await reply_to.reply("Faollik hisoblanmoqda, biroz kuting.")
+        return
+    FAOLLIK_RUNNING = True
+    try:
+        if reply_to:
+            await reply_to.reply(f"⏳ So'nggi {days} kun hisoblanmoqda, bir necha daqiqa oladi…")
+        rows = await activity_scan(days)
+        print("FAOLLIK " + json.dumps({"days": days, "at": now().isoformat(), "rows": rows},
+                                      ensure_ascii=False))
+        txt = activity_text(rows, days)
+        while txt:
+            part, txt = txt[:3900], txt[3900:]
+            await client.send_message("me", part)
+    except Exception as e:
+        print(f"Faollik xatosi: {e!r}")
+    finally:
+        FAOLLIK_RUNNING = False
+
+
+async def activity_once_after_start():
+    """Yangi buyruq qo'shilgandan keyin bir marta o'zi ishlaydi."""
+    if STATE.get("faollik_auto_done"):
+        return
+    await asyncio.sleep(60)
+    await run_activity(7)
+    async with STATE_LOCK:
+        STATE["faollik_auto_done"] = now().isoformat()
+        save_state(STATE)
+
+
 async def group_stats_text(top=None):
     """Guruhlar bo'yicha: havoladan nechta odam kirdi, nechtasi buyurtma berdi."""
     data = await fetch_stats()
@@ -934,6 +1054,7 @@ async def start_client(c):
                 pass
 
     print(f"Ulandi: {me.first_name} ({me.id})")
+    asyncio.create_task(activity_once_after_start())
 
 
 async def main():
