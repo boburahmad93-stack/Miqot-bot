@@ -48,7 +48,7 @@ SLOTS = [s.strip() for s in os.environ.get(
 BREAKFAST_SLOTS = [s.strip() for s in os.environ.get(
     "BREAKFAST_SLOTS", "06:20").split(",") if s.strip()]   # bu vaqtlarda faqat nonushta menyusi
 AD_SLOTS = [s.strip() for s in os.environ.get(
-    "AD_SLOTS", "14:00,19:30,22:30").split(",") if s.strip()]   # #elon reklamalari vaqtlari
+    "AD_SLOTS", "10:30,13:30,14:30,16:30,19:30,21:30").split(",") if s.strip()]   # #elon reklamalari vaqtlari
 AD_LATE_MIN = 60   # reklama vaqtidan bir soatdan ko'p kechiksa, o'tkazib yuboriladi
 PAUSE_MIN = int(os.environ.get("PAUSE_MIN", "60"))
 PAUSE_MAX = int(os.environ.get("PAUSE_MAX", "120"))
@@ -771,6 +771,7 @@ async def run_slot(slot, menu, with_link=True):
             d["slots"].setdefault(slot, []).append(gid)
             if err is None:
                 d["sent"] += 1
+                print(f"[{slot}] yuborildi: {STATE['groups'].get(gid, gid)}")
             else:
                 d["fails"][gid] = f"{STATE['groups'].get(gid, gid)}: {reason(err)}"
                 print(f"[{slot}] {gid} yuborilmadi: {err!r}")
@@ -1054,6 +1055,14 @@ async def start_client(c):
                 pass
 
     print(f"Ulandi: {me.first_name} ({me.id})")
+    d = STATE.get("day") or {}
+    print(f"Holat: guruhlar={len(STATE['groups'])}, "
+          f"asosiy menyu bugun={'bor' if menu_ready(False) else 'yoq'}, "
+          f"nonushta={'bor' if menu_ready(True) else 'yoq'}, reklamalar={len(STATE['ads'])}, "
+          f"kun={d.get('date')}, yuborilgan={d.get('sent', 0)}, "
+          f"vaqtlar={ {k: len(v) for k, v in (d.get('slots') or {}).items()} }, "
+          f"xatolar={len(d.get('fails') or {})}, to'xtatilgan={d.get('stopped')}")
+    print(f"Menyu vaqtlari: {SLOTS}; reklama vaqtlari: {AD_SLOTS}")
     asyncio.create_task(activity_once_after_start())
 
 
