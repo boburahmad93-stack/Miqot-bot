@@ -137,6 +137,7 @@ checkout_state = {}
 
 BUILDER_CATEGORY = "Taomni o'zingiz tayyorlang"   # mijoz o'zi yig'adigan taom
 BUILDER_MIN_DEFAULT = 30                          # shundan kam bo'lsa qabul qilinmaydi
+ORDER_MIN_DEFAULT = float(os.environ.get("ORDER_MIN_TOTAL", "30"))  # har qanday buyurtma uchun eng kam summa (chegirmagacha)
 
 # Bo'lim nomi o'zgarsa, menyudagi eski mahsulotlar osilib qolmasligi uchun
 BUILDER_OLD_NAMES = ["O'zingiz yig'ing"]
@@ -1175,6 +1176,31 @@ def builder_min():
     except Exception:
         v = BUILDER_MIN_DEFAULT
     return v if v > 0 else 0.0
+
+def order_min():
+    """Har qanday mijoz buyurtmasi uchun eng kam summa.
+    Ovqatlar summasidan, juma/aksiya chegirmasidan OLDIN hisoblanadi."""
+    try:
+        v = money(load_settings().get("order_min", ORDER_MIN_DEFAULT))
+    except Exception:
+        v = ORDER_MIN_DEFAULT
+    return v if v > 0 else 0.0
+
+def _riyol(n):
+    v = money(n)
+    s = f"{v:.2f}"
+    if s.endswith(".00"):
+        s = s[:-3]
+    return s
+
+def order_min_error(original_total):
+    """Summa yetmasa mijozga ko'rsatiladigan matn, yetsa None."""
+    eng_kam = order_min()
+    if eng_kam <= 0 or money(original_total) >= eng_kam:
+        return None
+    yetmaydi = money(eng_kam - money(original_total))
+    return (f"Buyurtma uchun eng kamida {_riyol(eng_kam)} riyol bo'lishi kerak. "
+            f"Sizga yana {_riyol(yetmaydi)} riyol yetmayapti.")
 
 def set_builder_min(value):
     with DATA_LOCK:
@@ -2456,6 +2482,16 @@ def cart_summary_text(user_id):
     text += f"\n\nJami: {fmt_sum(total)}"
     return text, total
 
+def cart_original_total(user_id):
+    """Savatdagi ovqatlar summasi chegirmagacha."""
+    menu = {d["id"]: d for d in load_menu()}
+    jami = 0
+    for dish_id, qty in carts.get(user_id, {}).items():
+        dish = menu.get(dish_id)
+        if dish:
+            jami += dish["price"] * qty
+    return jami
+
 def build_cart_keyboard(user_id):
     cart = carts.get(user_id, {})
     menu = {d["id"]: d for d in load_menu()}
@@ -2527,6 +2563,10 @@ def cb_checkout(call):
     if not st["open"] and not is_owner(call.message.chat.id):
         bot.answer_callback_query(call.id, t("closed_short", lang), show_alert=True)
         bot.send_message(call.message.chat.id, closed_message(lang, st))
+        return
+    kam_xato = order_min_error(cart_original_total(user_id))
+    if kam_xato:
+        bot.answer_callback_query(call.id, kam_xato, show_alert=True)
         return
     checkout_state[user_id] = {"step": "name"}
     bot.send_message(call.message.chat.id, t("ask_name", lang), reply_markup=types.ReplyKeyboardRemove())
@@ -2704,6 +2744,15 @@ def _create_order_locked(items_cart, customer_name, phone, latitude, longitude, 
             yetmaydi = money(eng_kam - money(total))
             return None, (f"Eng kam buyurtma summasi \u2014 {fmt_sum(eng_kam)}. "
                           f"Hozir {fmt_sum(total)}, yana {fmt_sum(yetmaydi)} qo'shsangiz bo'ldi.")
+
+    # Umumiy eng kam summa: ovqatlar summasi chegirmagacha (original_total).
+    # Masalan 4 ta somsa 20 riyol — qabul qilinmaydi; 6 ta somsa 30 riyol —
+    # juma chegirmasi bilan 25 ga tushsa ham qabul qilinadi.
+    # Admin qo'lda kiritgan buyurtmaga bu cheklov qo'llanmaydi.
+    if not (extra or {}).get("entered_by"):
+        kam_xato = order_min_error(original_total)
+        if kam_xato:
+            return None, kam_xato
 
     # zaxirani kamaytiramiz
     tugaganlar = []
@@ -3627,6 +3676,7 @@ def build_repeat_plan(user_id):
 
     cart, lines, missing = {}, [], []
     total = 0
+    original = 0
     for it in last.get("items", []):
         if it.get("cancelled"):
             continue
@@ -3641,9 +3691,11 @@ def build_repeat_plan(user_id):
         unit = discounted_price(dish["price"], disc)
         cart[dish["id"]] = cart.get(dish["id"], 0) + qty
         total += unit * qty
+        original += dish["price"] * qty
         lines.append(f"{dish['name']} \u00d7 {qty} = {fmt_sum(unit * qty)}")
 
-    plan = {"cart": cart, "lines": lines, "missing": missing, "total": money(total)}
+    plan = {"cart": cart, "lines": lines, "missing": missing, "total": money(total),
+            "original": money(original)}
     return last, plan
 
 def repeat_address_line(st):
@@ -3706,13 +3758,14 @@ def handle_repeat_button(message):
                          reply_markup=main_keyboard(uid, message.from_user.username, lang))
         return
 
-    if not plan["cart"] or plan["total"] < REPEAT_MIN_TOTAL:
+    rep_min = order_min() or REPEAT_MIN_TOTAL
+    if not plan["cart"] or plan["original"] < rep_min:
         text = ""
         if plan["missing"]:
             # qaysi taom tushib qolganini baribir aytamiz
             text += t("rep_removed", lang, list=", ".join(plan["missing"])) + "\n\n"
-        text += t("rep_too_small", lang, sum=fmt_sum(plan["total"]),
-                  min=fmt_sum(REPEAT_MIN_TOTAL))
+        text += t("rep_too_small", lang, sum=fmt_sum(plan["original"]),
+                  min=fmt_sum(rep_min))
         bot.send_message(message.chat.id, text,
                          reply_markup=main_keyboard(uid, message.from_user.username, lang))
         return
@@ -4939,6 +4992,7 @@ def api_menu():
         "set_catalog": set_catalog_payload(),
         "builder_category": BUILDER_CATEGORY,
         "builder_min": builder_min(),
+        "order_min": order_min(),
         "shop": shop_status(),
         "logo_url": "/static/logo.jpg" if os.path.exists(LOGO_PATH) else None
     })

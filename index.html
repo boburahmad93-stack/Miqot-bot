@@ -599,6 +599,7 @@ const I18N = {
     sections:"Bo'limlar", backToSections:"Bo'limlar", dishesN:(n)=>`${n} ta taom`, newTag:"YANGI",
     cartTitle:"Savatingiz", cartEmpty:"Savat bo'sh.", perUnit:"dona", total:"Jami",
     minWarn:(m,c,d)=>`Eng kam buyurtma summasi \u2014 ${m}. Hozir ${c}, yana ${d} qo\u2018shsangiz bo\u2018ldi.`,
+    orderMinWarn:(m,d)=>`Buyurtma uchun eng kamida ${m} riyol bo\u2018lishi kerak. Sizga yana ${d} riyol yetmayapti.`,
     order:"Buyurtma berish", close:"Yopish",
     infoTitle:"Ma'lumotlaringiz", nameLabel:"Ismingiz", namePh:"Ismingiz",
     phoneLabel:"Telefon raqami", phonePh:"05xxxxxxxx yoki +998...",
@@ -653,6 +654,7 @@ const I18N = {
     sections:"الأقسام", backToSections:"الأقسام", dishesN:(n)=>`${n} طبق`, newTag:"جديد",
     cartTitle:"سلتك", cartEmpty:"السلة فارغة.", perUnit:"للقطعة", total:"الإجمالي",
     minWarn:(m,c,d)=>`الحد الأدنى للطلب ${m}. الحالي ${c}، أضف ${d} فقط.`,
+    orderMinWarn:(m,d)=>`يجب ألا يقل الطلب عن ${m} ريال. ينقصك ${d} ريال.`,
     order:"إتمام الطلب", close:"إغلاق",
     infoTitle:"بياناتك", nameLabel:"الاسم", namePh:"اسمك",
     phoneLabel:"رقم الهاتف", phonePh:"05xxxxxxxx",
@@ -707,6 +709,7 @@ const I18N = {
     sections:"Sections", backToSections:"Sections", dishesN:(n)=>`${n} dish${n===1?'':'es'}`, newTag:"NEW",
     cartTitle:"Your cart", cartEmpty:"Your cart is empty.", perUnit:"each", total:"Total",
     minWarn:(m,c,d)=>`Minimum order is ${m}. You have ${c} — just ${d} more to go.`,
+    orderMinWarn:(m,d)=>`The minimum order is ${m} SAR. You need ${d} SAR more.`,
     order:"Place order", close:"Close",
     infoTitle:"Your details", nameLabel:"Your name", namePh:"Your name",
     phoneLabel:"Phone number", phonePh:"05xxxxxxxx or +...",
@@ -761,6 +764,7 @@ const I18N = {
     sections:"Разделы", backToSections:"Разделы", dishesN:(n)=>{const a=n%10,b=n%100;return `${n} ` + (a===1&&b!==11?'блюдо':(a>=2&&a<=4&&(b<10||b>=20)?'блюда':'блюд'));}, newTag:"НОВОЕ",
     cartTitle:"Ваша корзина", cartEmpty:"Корзина пуста.", perUnit:"за шт.", total:"Итого",
     minWarn:(m,c,d)=>`Минимальный заказ — ${m}. Сейчас ${c}, добавьте ещё ${d}.`,
+    orderMinWarn:(m,d)=>`Минимальная сумма заказа — ${m} риялов. Не хватает ещё ${d} риялов.`,
     order:"Оформить заказ", close:"Закрыть",
     infoTitle:"Ваши данные", nameLabel:"Ваше имя", namePh:"Ваше имя",
     phoneLabel:"Номер телефона", phonePh:"05xxxxxxxx или +998...",
@@ -815,6 +819,7 @@ const I18N = {
     sections:"Bölümler", backToSections:"Bölümler", dishesN:(n)=>`${n} yemek`, newTag:"YENİ",
     cartTitle:"Sepetiniz", cartEmpty:"Sepet boş.", perUnit:"adet", total:"Toplam",
     minWarn:(m,c,d)=>`En az sipariş tutarı ${m}. Şu an ${c}, ${d} daha ekleyin.`,
+    orderMinWarn:(m,d)=>`Sipariş en az ${m} riyal olmalı. ${d} riyal daha eksik.`,
     order:"Sipariş ver", close:"Kapat",
     infoTitle:"Bilgileriniz", nameLabel:"Adınız", namePh:"Adınız",
     phoneLabel:"Telefon numarası", phonePh:"05xxxxxxxx veya +90...",
@@ -869,6 +874,7 @@ const I18N = {
     sections:"حصے", backToSections:"حصے", dishesN:(n)=>`${n} کھانے`, newTag:"نیا",
     cartTitle:"آپ کی ٹوکری", cartEmpty:"ٹوکری خالی ہے۔", perUnit:"فی عدد", total:"کل",
     minWarn:(m,c,d)=>`کم از کم آرڈر ${m} ہے۔ ابھی ${c}، مزید ${d} شامل کریں۔`,
+    orderMinWarn:(m,d)=>`آرڈر کم از کم ${m} ریال کا ہونا چاہیے۔ ابھی ${d} ریال کم ہیں۔`,
     order:"آرڈر دیں", close:"بند کریں",
     infoTitle:"آپ کی معلومات", nameLabel:"آپ کا نام", namePh:"آپ کا نام",
     phoneLabel:"فون نمبر", phonePh:"05xxxxxxxx یا +92...",
@@ -923,6 +929,7 @@ const I18N = {
     sections:"Bagian", backToSections:"Bagian", dishesN:(n)=>`${n} hidangan`, newTag:"BARU",
     cartTitle:"Keranjang Anda", cartEmpty:"Keranjang kosong.", perUnit:"per porsi", total:"Total",
     minWarn:(m,c,d)=>`Pesanan minimum ${m}. Saat ini ${c}, tambah ${d} lagi.`,
+    orderMinWarn:(m,d)=>`Pesanan minimal ${m} riyal. Masih kurang ${d} riyal.`,
     order:"Pesan sekarang", close:"Tutup",
     infoTitle:"Data Anda", nameLabel:"Nama Anda", namePh:"Nama Anda",
     phoneLabel:"Nomor telepon", phonePh:"05xxxxxxxx atau +62...",
@@ -976,6 +983,7 @@ let setCatalog = {};      // 'non' -> {emoji, names:{uz,ar,...}}
 let view = 'landing';     // 'landing' yoki 'menu'
 let builderCat = '';      // "O'zingiz yig'ing" bo'limi nomi
 let builderMin = 0;       // shu bo'limdan yig'ilgan taomning eng kam summasi
+let orderMin = 0;         // har qanday buyurtma uchun eng kam summa (chegirmagacha)
 let categories = [];
 let categoryEmoji = {};
 let cart = {};            // id -> qty
@@ -1272,6 +1280,7 @@ async function loadMenu(){
     saleInfo = data.discount || {active:false, percent:0};
     builderCat = data.builder_category || '';
   builderMin = Number(data.builder_min || 0);
+  orderMin = Number(data.order_min || 0);
   setCatalog = {};
     (data.set_catalog || []).forEach(function(it){ setCatalog[it.key] = it; });
     shopInfo = data.shop || {open:true, reason:null};
@@ -1613,6 +1622,25 @@ function builderBlock(){
   return { need: builderMin, now: total };
 }
 
+// Umumiy eng kam summa: ovqatlar summasi chegirmagacha (old_price bo'lsa o'sha)
+function orderMinBlock(){
+  if (!(orderMin > 0)) return null;
+  const entries = Object.entries(cart);
+  if (!entries.length) return null;
+  let total = 0;
+  for (const [id, qty] of entries){
+    const dish = menu.find(d => String(d.id) === String(id));
+    if (!dish) continue;
+    total += (dish.old_price || dish.price) * qty;
+  }
+  if (total >= orderMin) return null;
+  return { need: orderMin, now: total };
+}
+function riyolNum(n){
+  const v = Math.round(Number(n) * 100) / 100;
+  return Number.isInteger(v) ? String(v) : v.toFixed(2);
+}
+
 function updateCartBar(){
   const count = cartCount();
   $('cart-count').textContent = count;
@@ -1690,22 +1718,26 @@ function renderCartSheet(){
   }
   $('cart-total-amt').textContent = fmtSar(cartTotal());
   const blok = builderBlock();
+  const umumiy = blok ? null : orderMinBlock();
   const warn = $('min-warn');
   if (blok){
     warn.textContent = T().minWarn(fmtSar(blok.need), fmtSar(blok.now),
                                    fmtSar(blok.need - blok.now));
     warn.hidden = false;
+  } else if (umumiy){
+    warn.textContent = T().orderMinWarn(riyolNum(umumiy.need), riyolNum(umumiy.need - umumiy.now));
+    warn.hidden = false;
   } else {
     warn.hidden = true;
   }
-  $('go-checkout-btn').disabled = !!blok;
+  $('go-checkout-btn').disabled = !!(blok || umumiy);
   renderCashbackRows();
 }
 
 /* ---------- checkout ---------- */
 $('go-checkout-btn').addEventListener('click', ()=>{
   if (cartCount() === 0) return;
-  if (builderBlock()) return;
+  if (builderBlock() || orderMinBlock()) return;
   closeSheet('cart');
   const tgUser = tg && tg.initDataUnsafe && tg.initDataUnsafe.user;
   if (tgUser && tgUser.first_name && !$('in-name').value){
