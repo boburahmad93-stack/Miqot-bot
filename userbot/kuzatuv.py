@@ -34,6 +34,10 @@ DEFAULT_WORDS = {
         "osh kerak", "osh bormi", "osh kim", "palov kerak", "palov bormi",
         "somsa kerak", "somsa bormi", "manti kerak", "manti bormi",
         "somsa", "samsa", "manti", "manty",
+        "mastava", "mastova", "moshxo'rda", "mashxo'rda", "mashxurda", "dimlama", "norin", "narin",
+        "xonim", "hanum", "qurtoba", "go'shtsay", "gushtsay", "gulyash", "bifshteks", "kotlet",
+        "jarkop", "jarkob", "jarkoe", "qotirma", "ajabsanda", "bo'stirma", "golubs", "golubtsi",
+        "tiftel", "tefteli", "lag'mon", "lagman", "sho'rva", "shurva", "shurpa", "kabob", "kabab", "kebab",
         "lag'mon kerak", "lag'mon bormi", "sho'rva kerak", "sho'rva bormi",
         "kabob kerak", "shashlik kerak", "qozon kabob",
         # ruscha
