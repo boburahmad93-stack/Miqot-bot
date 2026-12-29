@@ -1170,6 +1170,62 @@ def too_soon(gid):
     return bool(last) and time.time() - last < SLOW_GAP_MIN * 60
 
 
+SLOW_LATEST = os.environ.get("SLOW_LATEST", "22:30")   # kechiktirilgan post bundan kech ketmaydi
+
+
+def enqueue_slow(gid, slot, msg_id, with_link):
+    """Sekin rejimli guruh uchun postni navbatga qo'yadi (chaqiruvchi STATE_LOCK ichida).
+    Navbatda xuddi shu xabar (masalan, bugungi menyu) allaqachon bo'lsa, ikkinchisi qo'shilmaydi."""
+    q = STATE.setdefault("slow_queue", {}).setdefault(gid, [])
+    if any(it["msg_id"] == msg_id for it in q):
+        return
+    q.append({"slot": slot, "msg_id": msg_id, "with_link": bool(with_link), "date": today_str()})
+
+
+async def slow_loop():
+    """Navbatdagi postlarni oraliq o'tishi bilan, tartib bo'yicha yuboradi."""
+    while True:
+        await asyncio.sleep(30)
+        try:
+            n = now()
+            for gid in list((STATE.get("slow_queue") or {}).keys()):
+                q = STATE["slow_queue"][gid]
+                q[:] = [it for it in q if it.get("date") == today_str()]
+                if not q or too_soon(gid) or gid not in STATE["groups"]:
+                    continue
+                if n > slot_dt(n, SLOW_LATEST) or day_state(STATE)["stopped"]:
+                    continue
+                it = q[0]
+                msg = await client.get_messages("me", ids=it["msg_id"])
+                title = STATE["groups"].get(gid, gid)
+                if not msg:
+                    q.pop(0)
+                    continue
+                link = await link_for(gid) if it["with_link"] else None
+                try:
+                    sent = await send_menu(int(gid), msg, link)
+                    async with STATE_LOCK:
+                        q.pop(0)
+                        STATE.setdefault("last_post", {})[gid] = time.time()
+                        day_state(STATE)["sent"] += 1
+                        save_state(STATE)
+                    print(f"[{it['slot']} kechiktirilgan] yuborildi: {title}")
+                    if link and sent:
+                        asyncio.create_task(verify_caption(gid, sent, it["slot"]))
+                except errors.SlowModeWaitError as e:
+                    async with STATE_LOCK:
+                        STATE.setdefault("last_post", {})[gid] = time.time() - SLOW_GAP_MIN * 60 + e.seconds + 30
+                    print(f"[{it['slot']} kechiktirilgan] {title}: yana {e.seconds} s kutiladi")
+                except Exception as e:
+                    async with STATE_LOCK:
+                        q.pop(0)
+                        day_state(STATE)["fails"][gid] = f"{title}: {reason(e)}"
+                        save_state(STATE)
+                    print(f"[{it['slot']} kechiktirilgan] {gid} yuborilmadi: {e!r}")
+        except Exception as e:
+            print(f"Sekin navbat xatosi: {e!r}")
+
+
 async def seed_last_post():
     """Ishga tushganda: sekin rejimli guruhlardagi oxirgi postimiz vaqtini Telegram'dan olamiz."""
     for gid in SLOW_GROUPS:
@@ -1280,9 +1336,10 @@ async def run_slot(slot, menu, with_link=True):
                 continue
             if too_soon(gid):
                 d["slots"].setdefault(slot, []).append(gid)
+                enqueue_slow(gid, slot, menu.id, with_link)
                 save_state(STATE)
-                print(f"[{slot}] o'tkazildi (sekin rejim, oxirgi postdan {SLOW_GAP_MIN} daqiqa o'tmagan): "
-                      f"{STATE['groups'].get(gid, gid)}")
+                print(f"[{slot}] kechiktirildi (sekin rejim): {STATE['groups'].get(gid, gid)}, "
+                      f"navbat: {len(STATE['slow_queue'][gid])} ta")
                 continue
         if not first:
             await asyncio.sleep(random.randint(PAUSE_MIN, PAUSE_MAX))
@@ -1699,6 +1756,7 @@ async def start_client(c):
     await apply_drop_env()
     await log_groups()
     await seed_last_post()
+    asyncio.create_task(slow_loop())
     asyncio.create_task(scan_today_captions())
     asyncio.create_task(activity_once_after_start())
 
