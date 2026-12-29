@@ -8,6 +8,10 @@ Qanday ishlaydi:
   * Boshqaruv faqat Saqlangan xabarlar orqali (#yordam). Guruhlarda hech qachon buyruqqa
     javob bermaydi.
 
+Kuzatuv (kuzatuv.py): tanlangan guruhlarda kimdir ovqat, dastavka, ziyofat so'rasa, Saqlangan
+xabarlarga guruh nomi, yozgan odam, matn va xabar havolasi bilan ogohlantirish keladi.
+Guruhga hech narsa yozilmaydi. Buyruqlar: #kuzatuv, #sozlar, #soz_qosh, #soz_olib.
+
 Kirish: bir martalik veb-sahifa (LOGIN_PASSWORD bilan himoyalangan). Telegram kodi va
 ikki bosqichli parol faqat shu sahifaga yoziladi; sessiya DATA_DIR dagi faylda saqlanadi.
 
@@ -36,7 +40,9 @@ from aiohttp import web
 from telethon import TelegramClient, events, errors, utils
 from telethon.sessions import StringSession
 from telethon.tl.functions.messages import SendMultiMediaRequest
-from telethon.tl.types import Channel, Chat, InputSingleMedia
+from telethon.tl.types import Channel, Chat, InputSingleMedia, User
+
+import kuzatuv
 
 API_ID = int(os.environ.get("API_ID", "0") or 0)
 API_HASH = os.environ.get("API_HASH", "")
@@ -113,6 +119,13 @@ def load_state():
     st.setdefault("ads", [])           # [{"msg_id"}] — #elon reklamalari, o'chirilguncha
     st.setdefault("ad_next", 0)        # navbatdagi reklama (reklamalar navbat bilan ketadi)
     st.setdefault("breakfast", None)   # {"msg_id"} — nonushta, yangisi kelguncha har kuni
+    w = st.setdefault("watch", {})     # guruhlardagi ovqat so'rovlarini kuzatish
+    w.setdefault("on", True)
+    w.setdefault("ads_too", False)     # reklamaga o'xshaganlarini ham yuborish
+    w.setdefault("words", copy.deepcopy(kuzatuv.DEFAULT_WORDS))
+    for cat, words in kuzatuv.DEFAULT_WORDS.items():
+        w["words"].setdefault(cat, list(words))
+    w.setdefault("stats", {})          # {"date","alerts","ads","dups"}
     st.setdefault("day", {})           # {"date","stopped","slots":{hhmm:[gid,...]},"fails":{gid:sabab},"sent":n,"reported","no_menu_told"}
     return st
 
@@ -302,6 +315,10 @@ HELP = (
     "#faollik — guruhlar faolligi: a'zolar, so'nggi 7 kunlik xabarlar, faol soatlar (#faollik 14 — 14 kun)\n"
     "#havolasiz 3 — 3-guruhga havolasiz yuborish (havola taqiqlangan guruhlar uchun)\n"
     "#havolali 3 — havolani qaytarish\n"
+    "#kuzatuv — guruhlarda ovqat/dastavka/ziyofat so'raganlarni kuzatish holati "
+    "(#kuzatuv yop / #kuzatuv och, #kuzatuv sinov matn — so'zni sinash)\n"
+    "#sozlar — kuzatiladigan so'zlar · #soz_qosh ovqat: dastavka, osh bormi · "
+    "#soz_olib ovqat: 3 (toifalar: ovqat, ziyofat, joy, kontekst, istisno)\n"
     "#toxta — bugun boshqa tashlamaydi\n"
     "#davom — bugun yana davom etadi\n\n"
     f"Nonushta vaqti: {', '.join(BREAKFAST_SLOTS)}. Asosiy menyu: "
@@ -568,6 +585,8 @@ async def cmd_status(event):
              f"Nonushta menyusi: {bf}",
              f"Reklamalar: {len(STATE['ads'])} ta, vaqtlari: {', '.join(ad_slots())}",
              f"Guruhlar: {len(STATE['groups'])} ta",
+             f"Kuzatuv: {'yoqilgan' if STATE['watch'].get('on') else 'o‘chirilgan'}, bugun "
+             f"{watch_stats()['alerts']} ta so'rov topildi (#kuzatuv)",
              f"Tashlangan xabarlar: {d['sent']} ta",
              f"Holat: {'⏸ to‘xtatilgan' if d['stopped'] else '▶️ ishlayapti'}",
              f"Keyingi vaqt: {nxt or 'bugun qolmadi'}"]
@@ -581,6 +600,8 @@ async def on_saved(event):
     msg = event.message
     text = (msg.raw_text or "").strip()
     low = text.lower()
+    if low.startswith("#") and await watch_command(event, text, low):
+        return
     if low.startswith("#menyu"):
         async with STATE_LOCK:
             STATE["menu"] = {"date": today_str(), "msg_id": msg.id}
@@ -732,6 +753,235 @@ async def on_saved(event):
             await event.reply(f"❌ Yuborilmadi ({item['title']}): {reason(e)}")
     elif low.startswith("#yordam") or low.startswith("#help"):
         await event.reply(HELP)
+
+
+# ---------------- guruhlarda ovqat so'rovlarini kuzatish ----------------
+# Guruhga hech narsa yozmaydi. Faqat egasining Saqlangan xabarlariga ogohlantirish yuboradi.
+
+WATCH_RECENT = {}        # (yuboruvchi, matn) -> vaqt — bir xil xabar bir nechta guruhga tashlansa, bitta ogohlantirish
+WATCH_SEEN = {}          # (guruh, xabar id) -> vaqt
+WATCH_PER_USER = {}      # yuboruvchi -> [vaqtlar] (bir odamdan soatiga 5 tadan ko'p emas)
+WATCH_DUP_SEC = 6 * 3600
+ME_ID = {"v": None}
+
+
+def watch_stats():
+    w = STATE["watch"]
+    st = w.get("stats") or {}
+    if st.get("date") != today_str():
+        st = {"date": today_str(), "alerts": 0, "ads": 0, "dups": 0}
+        w["stats"] = st
+    return st
+
+
+def msg_link(chat, msg_id):
+    if isinstance(chat, Channel):
+        if getattr(chat, "username", None):
+            return f"https://t.me/{chat.username}/{msg_id}"
+        return f"https://t.me/c/{chat.id}/{msg_id}"
+    return None
+
+
+def person_html(sender):
+    if sender is None:
+        return "noma'lum"
+    name = " ".join(x for x in [getattr(sender, "first_name", None), getattr(sender, "last_name", None)] if x) \
+        or getattr(sender, "title", None) or "nomsiz"
+    out = f'<a href="tg://user?id={sender.id}">{html.escape(name)}</a>'
+    if getattr(sender, "username", None):
+        out += f" (@{html.escape(sender.username)})"
+    return out
+
+
+def alert_html(res, chat_title, sender, text, link, when, ad=None):
+    icon, label = kuzatuv.CATS[res["cat"]]
+    if res["cat"] == "joy":
+        label = "Joy + ovqat/tadbir"
+    body = text if len(text) <= 900 else text[:900] + "…"
+    lines = [f"{icon} <b>{label} so'rovi</b>" + (" ⚠️ <i>reklamaga o'xshaydi</i>" if ad else ""),
+             f"👥 {html.escape(chat_title or 'guruh')}",
+             f"👤 {person_html(sender)}",
+             f"🕒 {when.strftime('%H:%M')}",
+             f"💬 <i>{html.escape(body)}</i>",
+             f"🔑 {html.escape(', '.join(dict.fromkeys(res['hits'])))}"]
+    if ad:
+        lines.append(f"⚠️ {html.escape(ad)}")
+    lines.append(f'🔗 <a href="{link}">Xabarni ochish</a>' if link
+                 else "🔗 Havola yo'q (oddiy guruh) — guruhni ochib qarang")
+    return "\n".join(lines)
+
+
+def _watch_prune(t):
+    for dct in (WATCH_RECENT, WATCH_SEEN):
+        for k, v in list(dct.items()):
+            if t - v > WATCH_DUP_SEC:
+                dct.pop(k, None)
+    for k, v in list(WATCH_PER_USER.items()):
+        v[:] = [x for x in v if t - x < 3600]
+        if not v:
+            WATCH_PER_USER.pop(k, None)
+
+
+async def on_group(event):
+    """Guruhdagi har bir yangi xabar: so'rovga o'xshasa — Saqlangan xabarlarga ogohlantirish."""
+    w = STATE["watch"]
+    if not w.get("on"):
+        return
+    gid = str(event.chat_id)
+    if gid not in STATE["groups"]:
+        return
+    msg = event.message
+    if msg.out or msg.fwd_from or getattr(msg, "via_bot_id", None):
+        return
+    text = msg.raw_text or ""
+    res, ad = kuzatuv.check(text, w["words"])
+    if not res:
+        return
+    sender = await event.get_sender()
+    if not isinstance(sender, User) or sender.bot or sender.id == ME_ID["v"]:
+        return
+    t = time.time()
+    _watch_prune(t)
+    key_msg = (gid, msg.id)
+    key_txt = (sender.id, kuzatuv.normalize(text)[:200])
+    async with STATE_LOCK:
+        st = watch_stats()
+        if key_msg in WATCH_SEEN:
+            return
+        WATCH_SEEN[key_msg] = t
+        if key_txt in WATCH_RECENT or len(WATCH_PER_USER.get(sender.id, [])) >= 5:
+            st["dups"] += 1
+            save_state(STATE)
+            return
+        if ad and not w.get("ads_too"):
+            st["ads"] += 1
+            save_state(STATE)
+            print(f"[kuzatuv] reklama deb o'tkazildi ({ad}): {STATE['groups'].get(gid, gid)}")
+            return
+        WATCH_RECENT[key_txt] = t
+        WATCH_PER_USER.setdefault(sender.id, []).append(t)
+        st["alerts"] += 1
+        save_state(STATE)
+    chat = await event.get_chat()
+    title = getattr(chat, "title", None) or STATE["groups"].get(gid, gid)
+    txt = alert_html(res, title, sender, text, msg_link(chat, msg.id), now(), ad)
+    await client.send_message("me", txt, parse_mode="html", link_preview=False)
+    print(f"[kuzatuv] ogohlantirish: {res['cat']} — {title}")
+
+
+def _parse_cat(arg):
+    """'ovqat: a, b' -> ('ovqat', 'a, b'); toifa yozilmasa — ovqat."""
+    m = re.match(r"\s*([a-z'ʻ’]+)\s*:\s*(.*)$", arg, re.S | re.I)
+    if m and m.group(1).lower() in kuzatuv.CATS:
+        return m.group(1).lower(), m.group(2)
+    return "ovqat", arg
+
+
+def _split_words(arg):
+    return [x.strip() for x in re.split(r"[,\n;]+", arg) if x.strip()]
+
+
+def words_text():
+    w = STATE["watch"]["words"]
+    out = ["🔎 Kuzatiladigan so'zlar (lotin va kirill yozuvi ikkalasi ham topiladi, "
+           "katta-kichik harf farqi yo'q):"]
+    for cat, (icon, label) in kuzatuv.CATS.items():
+        items = w.get(cat, [])
+        out.append(f"\n{icon} {cat} — {label} ({len(items)} ta)")
+        out += [f"{i}. {kuzatuv.show(x)}" for i, x in enumerate(items, 1)] or ["(bo'sh)"]
+    out.append("\nQo'shish: #soz_qosh ovqat: osh bormi, dastavka\n"
+               "Olish: #soz_olib ovqat: 3 5 yoki #soz_olib ziyofat: banket")
+    return "\n".join(out)
+
+
+async def reply_long(event, text):
+    chunk = ""
+    for line in text.split("\n"):
+        if len(chunk) + len(line) > 3800:
+            await event.reply(chunk)
+            chunk = ""
+        chunk += line + "\n"
+    if chunk.strip():
+        await event.reply(chunk)
+
+
+async def watch_command(event, text, low):
+    """Kuzatuv buyruqlari. Bajarilsa True."""
+    w = STATE["watch"]
+    if low.startswith("#sozlar") or low.startswith("#so'zlar"):
+        await reply_long(event, words_text())
+        return True
+    if low.startswith("#soz_qosh") or low.startswith("#soz_olib"):
+        add = low.startswith("#soz_qosh")
+        cat, arg = _parse_cat(text[len("#soz_qosh"):])
+        items = _split_words(arg)
+        if not items:
+            await event.reply("Masalan: #soz_qosh ovqat: osh bormi, dastavka  (toifalar: "
+                              + ", ".join(kuzatuv.CATS) + ")")
+            return True
+        lst = w["words"].setdefault(cat, [])
+        done = []
+        async with STATE_LOCK:
+            if add:
+                have = {kuzatuv.normalize(x) for x in lst}
+                for x in items:
+                    if kuzatuv.normalize(x) and kuzatuv.normalize(x) not in have:
+                        lst.append(x)
+                        have.add(kuzatuv.normalize(x))
+                        done.append(x)
+            else:
+                nums = [int(x) for x in re.findall(r"\b\d+\b", arg)] if all(
+                    re.fullmatch(r"[\d\s]+", x) for x in items) else []
+                drop = set()
+                if nums:
+                    drop = {i - 1 for i in nums if 1 <= i <= len(lst)}
+                else:
+                    want = {kuzatuv.normalize(x) for x in items}
+                    drop = {i for i, x in enumerate(lst) if kuzatuv.normalize(x) in want}
+                done = [lst[i] for i in sorted(drop)]
+                lst[:] = [x for i, x in enumerate(lst) if i not in drop]
+            save_state(STATE)
+        verb = "qo'shildi" if add else "olib tashlandi"
+        await event.reply((f"✅ {cat}: {verb}: " + ", ".join(kuzatuv.show(x) for x in done)) if done
+                          else "Hech narsa o'zgarmadi (so'z allaqachon bor yoki topilmadi). Ro'yxat: #sozlar")
+        return True
+    if low.startswith("#kuzat"):
+        arg = re.sub(r"^#\w+", "", text).strip()
+        a = arg.lower()
+        if a.startswith("sinov"):
+            sample = arg[5:].strip()
+            if not sample:
+                await event.reply("Masalan: #kuzatuv sinov Dastafka bormi Aziziyaga?")
+                return True
+            res, ad = kuzatuv.check(sample, w["words"])
+            if not res:
+                await event.reply("➖ Bu xabarga ogohlantirish kelmaydi (so'z topilmadi yoki istisno).")
+                return True
+            me = await client.get_me()
+            txt = alert_html(res, "SINOV guruh", me, sample, None, now(), ad)
+            note = ("\n\n(Sinov. Reklamaga o'xshagani uchun haqiqiy guruhda kelmaydi — "
+                    "#kuzatuv reklama och desangiz keladi.)" if ad and not w.get("ads_too") else "\n\n(Sinov)")
+            await client.send_message("me", txt + note, parse_mode="html", link_preview=False)
+            return True
+        async with STATE_LOCK:
+            if a in ("yop", "o'chir", "ochir", "off"):
+                w["on"] = False
+            elif a in ("och", "yoq", "on"):
+                w["on"] = True
+            elif a.startswith("reklama"):
+                w["ads_too"] = a.split()[-1] in ("och", "yoq", "on")
+            st = watch_stats()
+            save_state(STATE)
+        await event.reply(
+            f"🔎 Kuzatuv: {'▶️ yoqilgan' if w['on'] else '⏸ o‘chirilgan'}\n"
+            f"Guruhlar: {len(STATE['groups'])} ta (#guruhlar dagi ✅ lar)\n"
+            f"Bugun ogohlantirish: {st['alerts']} ta · reklama deb o'tkazildi: {st['ads']} ta · "
+            f"takror: {st['dups']} ta\n"
+            f"Reklamaga o'xshaganlar: {'ham keladi' if w.get('ads_too') else 'kelmaydi'} "
+            "(#kuzatuv reklama och / #kuzatuv reklama yop)\n"
+            "So'zlar: #sozlar · sinash: #kuzatuv sinov matn · #kuzatuv yop / #kuzatuv och")
+        return True
+    return False
 
 
 def reason(e):
@@ -1154,6 +1404,15 @@ async def start_client(c):
                 await event.reply(f"Xato: {type(e).__name__}")
             except Exception:
                 pass
+
+    ME_ID["v"] = me.id
+
+    @c.on(events.NewMessage(incoming=True, func=lambda e: e.is_group))
+    async def _group(event):
+        try:
+            await on_group(event)
+        except Exception as e:
+            print(f"Kuzatuv xatosi: {e!r}")
 
     print(f"Ulandi: {me.first_name} ({me.id})")
     d = STATE.get("day") or {}
