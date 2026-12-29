@@ -6156,7 +6156,7 @@ KITCHEN_PAGE_HTML = """<!doctype html>
   // Server yangi kod bilan qayta ishga tushsa, ochiq turgan sahifa eski kodda
   // qolib ketadi. O'zi qayta yuklanmaydi (Bluetooth uzilib qoladi) — tepada
   // ogohlantirish va tugma chiqaramiz.
-  var PAGE_VER = '__VER__';
+  var PAGE_VER = '__KVER__';
   function showUpdate(){
     if (document.getElementById('updBar')) return;
     var b = document.createElement('div');
@@ -6169,7 +6169,15 @@ KITCHEN_PAGE_HTML = """<!doctype html>
     btn.textContent = 'Yangilash';
     btn.style.cssText = 'margin-left:8px;padding:8px 16px;font:bold 16px sans-serif;' +
                         'border:0;border-radius:8px;background:#fff;color:#c62828';
-    btn.addEventListener('click', function(){ location.reload(); });
+    btn.addEventListener('click', function(){
+      // Oddiy reload Telegram oynasida eski sahifani keshdan qaytaradi —
+      // manzilga yangi belgi qo'shib, serverdan qaytadan olamiz.
+      try{
+        var u = new URL(location.href);
+        u.searchParams.set('r', String(Date.now()));
+        location.replace(u.toString());
+      }catch(e){ location.reload(); }
+    });
     b.appendChild(btn);
     document.body.appendChild(b);
   }
@@ -7540,6 +7548,11 @@ TGORDER_PAGE_HTML = """<!doctype html>
 </html>
 """
 
+# Oshxona sahifasining o'z versiyasi — faqat sahifa kodi o'zgarganda o'zgaradi.
+# (Fayl vaqti har deploy'da, hatto boshqa xizmat o'zgarganda ham yangilanadi,
+# shuning uchun "Yangi versiya" ogohlantirishi bekordan chiqib qolardi.)
+KITCHEN_VER = hashlib.sha1(KITCHEN_PAGE_HTML.encode("utf-8")).hexdigest()[:12]
+
 # ---------- nasiya va avans sahifasi ----------
 
 @app.route("/hisob")
@@ -8041,7 +8054,8 @@ def kitchen_page():
     if not admin_from_request():
         return ("<h3 style='font-family:sans-serif;padding:24px;line-height:1.6'>Ruxsat yo'q.<br><br>"
                 "Telegramda botga <b>/start</b> yuboring va \"🖨 Oshxona\" tugmasini bosing.</h3>"), 403
-    return no_cache(KITCHEN_PAGE_HTML.replace("__VER__", APP_VERSION))
+    return no_cache(KITCHEN_PAGE_HTML.replace("__VER__", APP_VERSION)
+                    .replace("__KVER__", KITCHEN_VER))
 
 @app.route("/api/print/pending")
 def api_print_pending():
@@ -8077,7 +8091,7 @@ def api_print_pending():
     out.sort(key=lambda x: x["id"])
     return jsonify({"orders": out, "shop": shop_status(),
                     "has_logo": os.path.exists(LOGO_PATH),
-                    "ver": APP_VERSION})
+                    "ver": KITCHEN_VER})
 
 @app.route("/api/print/done", methods=["POST"])
 def api_print_done():
