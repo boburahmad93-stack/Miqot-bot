@@ -815,6 +815,18 @@ async def log_groups():
             print(f"[guruh] {gid} | {title} | TOPILMADI ({type(e).__name__}) | {kind}")
 
 
+async def apply_drop_env():
+    """GROUP_DROP o'zgaruvchisidagi guruh id'larini (vergul bilan) menyu ro'yxatidan olib tashlaydi
+    (masalan, akkaunt chiqarib yuborilgan guruh)."""
+    for gid in [x.strip() for x in os.environ.get("GROUP_DROP", "").split(",") if x.strip()]:
+        async with STATE_LOCK:
+            title = STATE["groups"].pop(gid, None)
+            STATE["watch"]["only"].pop(gid, None)
+            save_state(STATE)
+        if title:
+            print(f"[guruh] ro'yxatdan olindi: {title} ({gid})")
+
+
 async def apply_watch_only_env():
     """WATCH_ONLY o'zgaruvchisidagi guruhlarni (t.me nomi, vergul bilan) faqat kuzatishga o'tkazadi:
     menyu/reklama ro'yxatidan olinadi, kuzatuv qoladi."""
@@ -1538,6 +1550,7 @@ async def start_client(c):
     asyncio.create_task(ad_auto_loop())
     asyncio.create_task(bot_alert_test_once())
     await apply_watch_only_env()
+    await apply_drop_env()
     await log_groups()
     asyncio.create_task(activity_once_after_start())
 
