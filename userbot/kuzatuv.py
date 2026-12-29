@@ -33,6 +33,7 @@ DEFAULT_WORDS = {
         "nonushta kerak", "nonushta bormi", "nonushtaga",
         "osh kerak", "osh bormi", "osh kim", "palov kerak", "palov bormi",
         "somsa kerak", "somsa bormi", "manti kerak", "manti bormi",
+        "somsa", "samsa", "manti", "manty",
         "lag'mon kerak", "lag'mon bormi", "sho'rva kerak", "sho'rva bormi",
         "kabob kerak", "shashlik kerak", "qozon kabob",
         # ruscha

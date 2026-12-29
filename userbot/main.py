@@ -921,6 +921,29 @@ async def log_groups():
             print(f"[guruh] {gid} | {title} | TOPILMADI ({type(e).__name__}) | {kind}")
 
 
+async def apply_watch_add_env():
+    """WATCH_ADD="ovqat:somsa,manti;ziyofat:..." — kuzatuv so'zlariga qo'shadi (bor bo'lsa qo'shmaydi)."""
+    raw = os.environ.get("WATCH_ADD", "")
+    added = []
+    async with STATE_LOCK:
+        for part in [x for x in raw.split(";") if x.strip()]:
+            cat, _, words = part.partition(":")
+            cat = cat.strip().lower()
+            if cat not in kuzatuv.CATS:
+                continue
+            lst = STATE["watch"]["words"].setdefault(cat, [])
+            have = {kuzatuv.normalize(x) for x in lst}
+            for w in [x.strip() for x in words.split(",") if x.strip()]:
+                if kuzatuv.normalize(w) not in have:
+                    lst.append(w)
+                    have.add(kuzatuv.normalize(w))
+                    added.append(f"{cat}:{w}")
+        if added:
+            save_state(STATE)
+    if added:
+        print(f"[kuzatuv] so'z qo'shildi: {', '.join(added)}")
+
+
 async def apply_nolink_env():
     """NOLINK_GROUPS o'zgaruvchisidagi guruh id'larini havolasiz ro'yxatga qo'shadi."""
     for gid in [x.strip() for x in os.environ.get("NOLINK_GROUPS", "").split(",") if x.strip()]:
@@ -1983,6 +2006,7 @@ async def start_client(c):
     asyncio.create_task(bot_alert_test_once())
     await apply_watch_only_env()
     await apply_drop_env()
+    await apply_watch_add_env()
     await apply_nolink_env()
     await apply_nophone_env()
     await apply_split_env()
