@@ -774,6 +774,37 @@ def watch_stats():
     return st
 
 
+async def bot_alert(html_text):
+    """Ogohlantirishni Miqot bot orqali egasining shaxsiy chatiga ham yuboradi (telefon jiringlaydi)."""
+    if not BOT_API_URL or not STATS_KEY or not STATE["watch"].get("bot_on", True):
+        return False
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as sess:
+            async with sess.post(f"{BOT_API_URL}/api/kuzatuv", params={"key": STATS_KEY},
+                                 json={"html": html_text}) as r:
+                if r.status != 200:
+                    print(f"[kuzatuv] botga ketmadi: HTTP {r.status}")
+                    return False
+        return True
+    except Exception as e:
+        print(f"[kuzatuv] botga ketmadi: {e!r}")
+        return False
+
+
+async def bot_alert_test_once():
+    """Yangi o'rnatilgandan keyin bir marta: bot orqali sinov xabari."""
+    if STATE["watch"].get("bot_test_done"):
+        return
+    await asyncio.sleep(10)
+    ok = await bot_alert("✅ <b>Sinov</b>: guruhlarda ovqat, dastavka yoki ziyofat so'ralsa, "
+                         "ogohlantirish endi shu botga ham keladi (Saqlangan xabarlarga ham).")
+    print(f"[kuzatuv] bot sinov xabari: {'ketdi' if ok else 'ketmadi'}")
+    if ok:
+        async with STATE_LOCK:
+            STATE["watch"]["bot_test_done"] = now().isoformat()
+            save_state(STATE)
+
+
 def msg_link(chat, msg_id):
     if isinstance(chat, Channel):
         if getattr(chat, "username", None):
@@ -865,8 +896,12 @@ async def on_group(event):
     chat = await event.get_chat()
     title = getattr(chat, "title", None) or STATE["groups"].get(gid, gid)
     txt = alert_html(res, title, sender, text, msg_link(chat, msg.id), now(), ad)
-    await client.send_message("me", txt, parse_mode="html", link_preview=False)
-    print(f"[kuzatuv] ogohlantirish: {res['cat']} — {title}")
+    try:
+        await client.send_message("me", txt, parse_mode="html", link_preview=False)
+    except Exception as e:
+        print(f"[kuzatuv] Saqlangan xabarlarga ketmadi: {e!r}")
+    sent_bot = await bot_alert(txt)
+    print(f"[kuzatuv] ogohlantirish: {res['cat']} — {title} (bot: {'ha' if sent_bot else 'yoq'})")
 
 
 def _parse_cat(arg):
@@ -962,12 +997,15 @@ async def watch_command(event, text, low):
             note = ("\n\n(Sinov. Reklamaga o'xshagani uchun haqiqiy guruhda kelmaydi — "
                     "#kuzatuv reklama och desangiz keladi.)" if ad and not w.get("ads_too") else "\n\n(Sinov)")
             await client.send_message("me", txt + note, parse_mode="html", link_preview=False)
+            await bot_alert(txt + note)
             return True
         async with STATE_LOCK:
             if a in ("yop", "o'chir", "ochir", "off"):
                 w["on"] = False
             elif a in ("och", "yoq", "on"):
                 w["on"] = True
+            elif a.startswith("bot"):
+                w["bot_on"] = a.split()[-1] in ("och", "yoq", "on")
             elif a.startswith("reklama"):
                 w["ads_too"] = a.split()[-1] in ("och", "yoq", "on")
             st = watch_stats()
@@ -979,6 +1017,8 @@ async def watch_command(event, text, low):
             f"takror: {st['dups']} ta\n"
             f"Reklamaga o'xshaganlar: {'ham keladi' if w.get('ads_too') else 'kelmaydi'} "
             "(#kuzatuv reklama och / #kuzatuv reklama yop)\n"
+            f"Miqot botga ham yuborish: {'ha' if w.get('bot_on', True) else 'yoq'} "
+            "(#kuzatuv bot och / #kuzatuv bot yop)\n"
             "So'zlar: #sozlar · sinash: #kuzatuv sinov matn · #kuzatuv yop / #kuzatuv och")
         return True
     return False
@@ -1424,6 +1464,7 @@ async def start_client(c):
           f"xatolar={len(d.get('fails') or {})}, to'xtatilgan={d.get('stopped')}")
     print(f"Menyu vaqtlari: {SLOTS}; reklama vaqtlari: {ad_slots()}")
     asyncio.create_task(ad_auto_loop())
+    asyncio.create_task(bot_alert_test_once())
     asyncio.create_task(activity_once_after_start())
 
 

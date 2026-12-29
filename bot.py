@@ -8926,6 +8926,29 @@ def api_src_stats():
         return jsonify({"error": "forbidden"}), 403
     return jsonify({"bot": bot_username(), "src": src_stats()})
 
+@app.route("/api/kuzatuv", methods=["POST"])
+def api_watch_alert():
+    """avto-e'lon dasturi uchun: guruhda ovqat so'ragan odam haqida ogohlantirishni egasiga
+    shu bot orqali yuboradi (telefon ovoz bilan xabar bersin). STATS_KEY bilan himoyalangan."""
+    key = request.args.get("key", "")
+    if not STATS_KEY or not hmac.compare_digest(key.encode(), STATS_KEY.encode()):
+        return jsonify({"error": "forbidden"}), 403
+    body = request.get_json(silent=True) or {}
+    html_text = str(body.get("html") or "")[:4000]
+    if not html_text or not OWNER_CHAT_ID:
+        return jsonify({"error": "empty"}), 400
+    try:
+        bot.send_message(OWNER_CHAT_ID, html_text, parse_mode="HTML", disable_web_page_preview=True)
+    except Exception as e:
+        print(f"Kuzatuv ogohlantirishi HTML bilan ketmadi, oddiy matn bilan: {e}")
+        plain = re.sub(r'<a href="tg://user\?id=\d+">(.*?)</a>', r"\1", html_text)
+        try:
+            bot.send_message(OWNER_CHAT_ID, plain, parse_mode="HTML", disable_web_page_preview=True)
+        except Exception as e2:
+            print(f"Kuzatuv ogohlantirishi yuborilmadi: {e2}")
+            return jsonify({"error": "send"}), 502
+    return jsonify({"ok": True})
+
 @bot.message_handler(commands=["havola_hisobot", "link_report"])
 def cmd_invite_report(message):
     """Qaysi havola orqali nechta mijoz kelgan va nechta buyurtma bergan."""
