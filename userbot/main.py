@@ -487,6 +487,8 @@ def tag_of(gid):
 
 async def link_for(gid):
     """Shu guruh uchun botga olib boradigan havola (yoki None)."""
+    if os.environ.get("ADD_LINK", "1") == "0":     # egasi: pastdagi havola qo'shilmasin
+        return None
     if gid in STATE["nolink"]:
         return None
     name = await bot_name()
@@ -1278,7 +1280,7 @@ async def slow_loop():
                         day_state(STATE)["sent"] += 1
                         save_state(STATE)
                     print(f"[{it['slot']} kechiktirilgan] yuborildi: {title}")
-                    if link and sent:
+                    if sent:
                         asyncio.create_task(verify_caption(gid, sent, it["slot"]))
                 except errors.SlowModeWaitError as e:
                     async with STATE_LOCK:
@@ -1435,7 +1437,7 @@ async def run_slot(slot, menu, with_link=True):
                 d["sent"] += 1
                 STATE.setdefault("last_post", {})[gid] = time.time()
                 print(f"[{slot}] yuborildi: {STATE['groups'].get(gid, gid)}")
-                if link and sent:
+                if sent:
                     asyncio.create_task(verify_caption(gid, sent, slot))
             else:
                 d["fails"][gid] = f"{STATE['groups'].get(gid, gid)}: {reason(err)}"
