@@ -53,7 +53,7 @@ AD_COUNT = int(os.environ.get("AD_COUNT", "6"))            # kuniga nechta rekla
 AD_EARLIEST = os.environ.get("AD_EARLIEST", "10:30")       # eng erta reklama vaqti
 AD_LATEST = os.environ.get("AD_LATEST", "22:00")           # eng kech reklama vaqti
 AD_MENU_GAP = 20      # menyu vaqtidan kamida shuncha daqiqa uzoq
-AD_GAP = 45           # ikki reklama orasida kamida shuncha daqiqa
+AD_GAP = int(os.environ.get("AD_GAP", "45"))   # ikki reklama orasida kamida shuncha daqiqa
 
 
 AD_FIXED = [s.strip() for s in os.environ.get(
@@ -63,7 +63,9 @@ AD_FIXED = [s.strip() for s in os.environ.get(
 def ad_slots():
     """Reklama vaqtlari: haftalik faollik bo'yicha o'zi tanlaganlari (yoki Railway'dagi AD_SLOTS)
     va har doim turadigan AD_FIXED kechki vaqtlar."""
-    auto = STATE.get("ad_slots") or ENV_AD_SLOTS
+    auto = STATE.get("ad_slots") or []
+    if len(auto) != AD_COUNT:          # soni o'zgargan bo'lsa, Railway'dagi AD_SLOTS ishlatiladi
+        auto = ENV_AD_SLOTS
     return sorted(set(auto) | set(AD_FIXED), key=_mins)
 AD_LATE_MIN = 60   # reklama vaqtidan bir soatdan ko'p kechiksa, o'tkazib yuboriladi
 PAUSE_MIN = int(os.environ.get("PAUSE_MIN", "60"))
