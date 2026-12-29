@@ -459,6 +459,11 @@ def add_link(text, link):
     return (text.rstrip() + "\n\n" if text.strip() else "") + f"{LINK_TEXT} {link}"
 
 
+NO_MEDIA_ERRORS = tuple(e for e in (getattr(errors, n, None) for n in (
+    "ChatSendPhotosForbiddenError", "ChatSendMediaForbiddenError", "ChatSendVideosForbiddenError",
+    "ChatSendDocsForbiddenError")) if e)
+
+
 async def send_menu(target, msg, link=None):
     try:
         await _send_menu(target, msg, link)
@@ -466,6 +471,21 @@ async def send_menu(target, msg, link=None):
         if not link:
             raise
         await _send_menu(target, msg, None)   # izoh juda uzun — havolasiz yuboramiz
+    except NO_MEDIA_ERRORS:
+        await send_text_only(target, msg, link)   # guruhda rasm taqiqlangan — faqat matn
+
+
+async def send_text_only(target, msg, link=None):
+    """Rasm taqiqlangan guruh uchun: menyu/reklamaning faqat matni (formatlari bilan)."""
+    items = await album_of(msg) if has_media(msg) else [msg]
+    src = next((m for m in items if (m.message or "").strip()), None)
+    if src is None:
+        raise RuntimeError("rasm taqiqlangan, menyuda matn yo'q")
+    text, ents = clean_caption(src)
+    text = add_link(text, link)
+    await client.send_message(target, text, formatting_entities=ents, parse_mode=None,
+                              link_preview=False)
+    print(f"Rasmsiz (faqat matn) yuborildi: {target}")
 
 
 async def _send_menu(target, msg, link=None):
