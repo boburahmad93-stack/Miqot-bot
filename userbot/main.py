@@ -1170,7 +1170,7 @@ def too_soon(gid):
     return bool(last) and time.time() - last < SLOW_GAP_MIN * 60
 
 
-SLOW_LATEST = os.environ.get("SLOW_LATEST", "22:30")   # kechiktirilgan post bundan kech ketmaydi
+SLOW_LATEST = os.environ.get("SLOW_LATEST", "22:45")   # kechiktirilgan post bundan kech ketmaydi
 
 
 def enqueue_slow(gid, slot, msg_id, with_link):
@@ -1179,7 +1179,13 @@ def enqueue_slow(gid, slot, msg_id, with_link):
     q = STATE.setdefault("slow_queue", {}).setdefault(gid, [])
     if any(it["msg_id"] == msg_id for it in q):
         return
-    q.append({"slot": slot, "msg_id": msg_id, "with_link": bool(with_link), "date": today_str()})
+    item = {"slot": slot, "msg_id": msg_id, "with_link": bool(with_link), "date": today_str()}
+    if slot.startswith("elon"):
+        # reklama navbatdagi menyudan oldin ketadi: menyu kechroq, yangi vaqti bilan boradi
+        i = next((k for k, it in enumerate(q) if not it["slot"].startswith("elon")), len(q))
+        q.insert(i, item)
+    else:
+        q.append(item)
 
 
 async def slow_loop():
