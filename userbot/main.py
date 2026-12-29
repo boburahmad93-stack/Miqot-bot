@@ -31,6 +31,7 @@ import json
 import os
 import random
 import re
+import sys
 import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
@@ -43,6 +44,11 @@ from telethon.tl.functions.messages import SendMultiMediaRequest
 from telethon.tl.types import Channel, Chat, InputSingleMedia, User
 
 import kuzatuv
+
+try:
+    sys.stdout.reconfigure(line_buffering=True)   # loglar darrov ko'rinsin
+except Exception:
+    pass
 
 API_ID = int(os.environ.get("API_ID", "0") or 0)
 API_HASH = os.environ.get("API_HASH", "")
@@ -125,7 +131,8 @@ def load_state():
     w.setdefault("words", copy.deepcopy(kuzatuv.DEFAULT_WORDS))
     for cat, words in kuzatuv.DEFAULT_WORDS.items():
         w["words"].setdefault(cat, list(words))
-    w.setdefault("stats", {})          # {"date","alerts","ads","dups"}
+    w.setdefault("stats", {})
+    w.setdefault("only", {})           # faqat kuzatiladigan guruhlar (menyu/reklama ketmaydi): id -> nom          # {"date","alerts","ads","dups"}
     st.setdefault("day", {})           # {"date","stopped","slots":{hhmm:[gid,...]},"fails":{gid:sabab},"sent":n,"reported","no_menu_told"}
     return st
 
@@ -317,6 +324,7 @@ HELP = (
     "#havolali 3 — havolani qaytarish\n"
     "#kuzatuv — guruhlarda ovqat/dastavka/ziyofat so'raganlarni kuzatish holati "
     "(#kuzatuv yop / #kuzatuv och, #kuzatuv sinov matn — so'zni sinash)\n"
+    "#kuzat_qosh 4 — 4-guruhni faqat kuzatish (menyu/reklama ketmaydi) · #kuzat_olib 4\n"
     "#sozlar — kuzatiladigan so'zlar · #soz_qosh ovqat: dastavka, osh bormi · "
     "#soz_olib ovqat: 3 (toifalar: ovqat, ziyofat, joy, kontekst, istisno)\n"
     "#toxta — bugun boshqa tashlamaydi\n"
@@ -507,7 +515,7 @@ async def cmd_listing(event):
         i += 1
         gid = str(utils.get_peer_id(ent))
         listing[str(i)] = {"id": gid, "title": dlg.name}
-        mark = "✅" if gid in STATE["groups"] else "▫️"
+        mark = "✅" if gid in STATE["groups"] else ("👁" if gid in STATE["watch"]["only"] else "▫️")
         nl = " 🚫havolasiz" if gid in STATE["nolink"] and gid in STATE["groups"] else ""
         rows.append(f"{i}. {mark} {dlg.name}{nl}")
     async with STATE_LOCK:
@@ -516,7 +524,8 @@ async def cmd_listing(event):
     if not rows:
         await event.reply("Siz a'zo bo'lgan guruh topilmadi.")
         return
-    head = f"Guruhlar ({len(STATE['groups'])} ta tanlangan). Qo'shish: #qosh 1 3, olish: #olib 2\n\n"
+    head = (f"Guruhlar ({len(STATE['groups'])} ta tanlangan). Qo'shish: #qosh 1 3, olish: #olib 2\n"
+            "👁 = faqat kuzatiladi (menyu ketmaydi): #kuzat_qosh 4 / #kuzat_olib 4\n\n")
     text = head
     for r in rows:
         if len(text) + len(r) > 3800:
@@ -543,6 +552,7 @@ async def cmd_add_remove(event, arg, add):
                 continue
             if add:
                 STATE["groups"][item["id"]] = item["title"]
+                STATE["watch"]["only"].pop(item["id"], None)
                 tag_of(item["id"])
             else:
                 STATE["groups"].pop(item["id"], None)
@@ -859,7 +869,7 @@ async def on_group(event):
     if not w.get("on"):
         return
     gid = str(event.chat_id)
-    if gid not in STATE["groups"]:
+    if gid not in STATE["groups"] and gid not in w.get("only", {}):
         return
     msg = event.message
     if msg.out or msg.fwd_from or getattr(msg, "via_bot_id", None):
@@ -894,7 +904,7 @@ async def on_group(event):
         st["alerts"] += 1
         save_state(STATE)
     chat = await event.get_chat()
-    title = getattr(chat, "title", None) or STATE["groups"].get(gid, gid)
+    title = getattr(chat, "title", None) or STATE["groups"].get(gid) or w["only"].get(gid, gid)
     txt = alert_html(res, title, sender, text, msg_link(chat, msg.id), now(), ad)
     try:
         await client.send_message("me", txt, parse_mode="html", link_preview=False)
@@ -980,6 +990,34 @@ async def watch_command(event, text, low):
         await event.reply((f"✅ {cat}: {verb}: " + ", ".join(kuzatuv.show(x) for x in done)) if done
                           else "Hech narsa o'zgarmadi (so'z allaqachon bor yoki topilmadi). Ro'yxat: #sozlar")
         return True
+    if low.startswith("#kuzat_qosh") or low.startswith("#kuzat_olib"):
+        add = low.startswith("#kuzat_qosh")
+        if not STATE["listing"]:
+            await event.reply("Avval #guruhlar deb yozing, keyin raqam bilan: #kuzat_qosh 5")
+            return True
+        nums = numbers(text)
+        if not nums:
+            await event.reply("Masalan: #kuzat_qosh 5 (raqam #guruhlar ro'yxatidan)")
+            return True
+        out = []
+        async with STATE_LOCK:
+            for n in nums:
+                item = STATE["listing"].get(n)
+                if not item:
+                    out.append(f"{n}: bunday raqam yo'q")
+                    continue
+                if add:
+                    w["only"][item["id"]] = item["title"]
+                    was = STATE["groups"].pop(item["id"], None)
+                    out.append(f"👁 {item['title']}: faqat kuzatiladi"
+                               + (" (menyu va reklama ro'yxatidan olindi)" if was else ""))
+                else:
+                    w["only"].pop(item["id"], None)
+                    out.append(f"{item['title']}: kuzatuvdan olindi")
+            save_state(STATE)
+        await event.reply("\n".join(out) + f"\n\nFaqat kuzatiladigan guruhlar: {len(w['only'])} ta. "
+                          "Bu guruhlarga menyu va reklama ketmaydi.")
+        return True
     if low.startswith("#kuzat"):
         arg = re.sub(r"^#\w+", "", text).strip()
         a = arg.lower()
@@ -1012,7 +1050,8 @@ async def watch_command(event, text, low):
             save_state(STATE)
         await event.reply(
             f"🔎 Kuzatuv: {'▶️ yoqilgan' if w['on'] else '⏸ o‘chirilgan'}\n"
-            f"Guruhlar: {len(STATE['groups'])} ta (#guruhlar dagi ✅ lar)\n"
+            f"Guruhlar: {len(STATE['groups'])} ta (#guruhlar dagi ✅ lar) + faqat kuzatiladigan "
+            f"{len(w.get('only', {}))} ta (👁, #kuzat_qosh 5 / #kuzat_olib 5)\n"
             f"Bugun ogohlantirish: {st['alerts']} ta · reklama deb o'tkazildi: {st['ads']} ta · "
             f"takror: {st['dups']} ta\n"
             f"Reklamaga o'xshaganlar: {'ham keladi' if w.get('ads_too') else 'kelmaydi'} "
