@@ -1158,6 +1158,34 @@ def reason(e):
     return type(e).__name__
 
 
+# ---------- sekin rejimli guruhlar: postlar orasida kamida SLOW_GAP_MIN daqiqa ----------
+SLOW_GROUPS = [x.strip() for x in os.environ.get("SLOW_GROUPS", "").split(",") if x.strip()]
+SLOW_GAP_MIN = int(os.environ.get("SLOW_GAP_MIN", "80"))
+
+
+def too_soon(gid):
+    if gid not in SLOW_GROUPS:
+        return False
+    last = (STATE.get("last_post") or {}).get(gid)
+    return bool(last) and time.time() - last < SLOW_GAP_MIN * 60
+
+
+async def seed_last_post():
+    """Ishga tushganda: sekin rejimli guruhlardagi oxirgi postimiz vaqtini Telegram'dan olamiz."""
+    for gid in SLOW_GROUPS:
+        try:
+            async for m in client.iter_messages(int(gid), from_user="me", limit=1):
+                t = m.date.timestamp()
+                lp = STATE.setdefault("last_post", {})
+                if t > lp.get(gid, 0):
+                    lp[gid] = t
+            print(f"[sekin] {STATE['groups'].get(gid, gid)}: oxirgi post "
+                  f"{datetime.fromtimestamp(STATE.get('last_post', {}).get(gid, 0), TZ):%H:%M}, "
+                  f"oraliq {SLOW_GAP_MIN} daqiqa")
+        except Exception as e:
+            print(f"[sekin] {gid}: {e!r}")
+
+
 # ---------- havolali yozuv o'chirilganini tekshirish ----------
 CAPTION_CHECK_SEC = int(os.environ.get("CAPTION_CHECK_SEC", "180"))
 
@@ -1250,6 +1278,12 @@ async def run_slot(slot, menu, with_link=True):
                 continue
             if gid in d["slots"].get(slot, []):
                 continue
+            if too_soon(gid):
+                d["slots"].setdefault(slot, []).append(gid)
+                save_state(STATE)
+                print(f"[{slot}] o'tkazildi (sekin rejim, oxirgi postdan {SLOW_GAP_MIN} daqiqa o'tmagan): "
+                      f"{STATE['groups'].get(gid, gid)}")
+                continue
         if not first:
             await asyncio.sleep(random.randint(PAUSE_MIN, PAUSE_MAX))
         first = False
@@ -1274,6 +1308,7 @@ async def run_slot(slot, menu, with_link=True):
             d["slots"].setdefault(slot, []).append(gid)
             if err is None:
                 d["sent"] += 1
+                STATE.setdefault("last_post", {})[gid] = time.time()
                 print(f"[{slot}] yuborildi: {STATE['groups'].get(gid, gid)}")
                 if link and sent:
                     asyncio.create_task(verify_caption(gid, sent, slot))
@@ -1663,6 +1698,7 @@ async def start_client(c):
     await apply_watch_only_env()
     await apply_drop_env()
     await log_groups()
+    await seed_last_post()
     asyncio.create_task(scan_today_captions())
     asyncio.create_task(activity_once_after_start())
 
