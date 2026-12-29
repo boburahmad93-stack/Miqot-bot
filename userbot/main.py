@@ -1296,6 +1296,26 @@ async def slow_loop():
             print(f"Sekin navbat xatosi: {e!r}")
 
 
+async def log_menu_caption():
+    """Tashxis uchun: bugungi menyu yozuvi (asl va havolasiz ko'rinishi) logga."""
+    try:
+        menu = await get_menu_msg(False)
+        if not menu:
+            return
+        items = await album_of(menu) if has_media(menu) else [menu]
+        src = next((m for m in items if (m.message or "").strip()), None)
+        if not src:
+            print("[menyu] yozuv yo'q")
+            return
+        text, ents = clean_caption(src)
+        plain, _ = strip_links(text, ents)
+        print("[menyu] asl yozuv: " + text.replace("\n", " ⏎ "))
+        print("[menyu] havolasiz: " + plain.replace("\n", " ⏎ "))
+        print("[menyu] formatlar: " + ", ".join(sorted({type(e).__name__ for e in (ents or [])})))
+    except Exception as e:
+        print(f"[menyu] {e!r}")
+
+
 async def seed_last_post():
     """Ishga tushganda: sekin rejimli guruhlardagi oxirgi postimiz vaqtini Telegram'dan olamiz."""
     for gid in SLOW_GROUPS:
@@ -1340,7 +1360,10 @@ async def verify_caption(gid, sent, slot):
         msgs = await client.get_messages(int(gid), ids=ids)
         gone = [i for (i, has_text), m in zip(sent, msgs) if has_text and m is None]
         if gone:
-            await mark_nolink(gid, f"{slot} dagi menyuning yozuvi (havolali) o'chirildi")
+            if not await mark_nolink(gid, f"{slot} dagi menyuning yozuvi o'chirildi"):
+                print(f"[havola] {STATE['groups'].get(gid, gid)} ({gid}): {slot} — havolasiz yozuv ham o'chirildi")
+        else:
+            print(f"[havola] {STATE['groups'].get(gid, gid)}: {slot} yozuvi joyida")
     except Exception as e:
         print(f"[havola] tekshirib bo'lmadi ({gid}): {e!r}")
 
@@ -1827,6 +1850,7 @@ async def start_client(c):
     await apply_nolink_env()
     await log_groups()
     await seed_last_post()
+    asyncio.create_task(log_menu_caption())
     asyncio.create_task(slow_loop())
     asyncio.create_task(scan_today_captions())
     asyncio.create_task(activity_once_after_start())
