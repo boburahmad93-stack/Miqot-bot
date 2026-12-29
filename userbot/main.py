@@ -1328,6 +1328,36 @@ async def slow_loop():
             print(f"Sekin navbat xatosi: {e!r}")
 
 
+async def ads_review():
+    """Reklamalar ro'yxatini logga yozadi; ADS_DROP_MATCH dagi so'z bor reklamalarni olib tashlaydi."""
+    match = kuzatuv.normalize(os.environ.get("ADS_DROP_MATCH", ""))
+    keep, dropped = [], []
+    for i, ad in enumerate(list(STATE["ads"]), 1):
+        try:
+            m = await client.get_messages("me", ids=ad["msg_id"])
+            items = await album_of(m) if m and has_media(m) else ([m] if m else [])
+            txt = next(((x.message or "") for x in items if (x.message or "").strip()), "")
+        except Exception as e:
+            txt = f"(o'qib bo'lmadi: {e!r})"
+        first = txt.strip().replace("\n", " ")[:80]
+        print(f"[reklama] {i}. id={ad['msg_id']} sana={ad.get('date')} — {first}")
+        if match and match in kuzatuv.normalize(txt):
+            dropped.append(ad["msg_id"])
+        else:
+            keep.append(ad)
+    if dropped:
+        async with STATE_LOCK:
+            STATE["ads"] = keep
+            STATE["ad_next"] = 0
+            d = day_state(STATE)
+            for k in [k for k, v in (d.get("ad_pick") or {}).items() if v in dropped]:
+                d["ad_pick"].pop(k, None)
+            for q in (STATE.get("slow_queue") or {}).values():
+                q[:] = [it for it in q if it["msg_id"] not in dropped]
+            save_state(STATE)
+        print(f"[reklama] olib tashlandi: {dropped}; qoldi {len(keep)} ta")
+
+
 async def log_recent_posts():
     """Tashxis: havolasiz/telefonsiz guruhlarda oxirgi postlarimiz (yozuvi bormi)."""
     for gid in list(STATE.get("nophone") or []):
@@ -1960,6 +1990,7 @@ async def start_client(c):
     await seed_last_post()
     asyncio.create_task(log_menu_caption())
     asyncio.create_task(log_recent_posts())
+    await ads_review()
     asyncio.create_task(slow_loop())
     asyncio.create_task(scan_today_captions())
     asyncio.create_task(activity_once_after_start())
