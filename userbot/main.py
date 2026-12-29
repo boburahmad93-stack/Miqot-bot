@@ -1315,6 +1315,14 @@ async def log_recent_posts():
                 rows.append(f"{m.id}@{m.date.astimezone(TZ):%H:%M} g{m.grouped_id or '-'} "
                             f"matn={len((m.message or '').strip())}")
             print(f"[tashxis] {STATE['groups'].get(gid, gid)}: " + " | ".join(rows))
+            ids_env = os.environ.get("DIAG_IDS", "")
+            if ids_env:
+                a, b = map(int, ids_env.split("-"))
+                ms = await client.get_messages(int(gid), ids=list(range(a, b + 1)))
+                print(f"[tashxis] id'lar {a}-{b}: " + " | ".join(
+                    f"{i}:{'yoq' if m is None else ('men' if m.out else 'boshqa')}"
+                    f"{'' if m is None else ' matn=' + str(len((m.message or '').strip()))}"
+                    for i, m in zip(range(a, b + 1), ms)))
         except Exception as e:
             print(f"[tashxis] {gid}: {e!r}")
 
@@ -1332,6 +1340,7 @@ async def log_menu_caption():
             return
         text, ents = clean_caption(src)
         plain, _ = strip_links(text, ents)
+        print(f"[menyu] albomda {len(items)} ta, yozuv {items.index(src) + 1}-sida")
         print("[menyu] asl yozuv: " + text.replace("\n", " ⏎ "))
         print("[menyu] havolasiz: " + plain.replace("\n", " ⏎ "))
         print("[menyu] telefonsiz: " + strip_links(text, ents, True)[0].replace("\n", " ⏎ "))
