@@ -1306,6 +1306,19 @@ async def slow_loop():
             print(f"Sekin navbat xatosi: {e!r}")
 
 
+async def log_recent_posts():
+    """Tashxis: havolasiz/telefonsiz guruhlarda oxirgi postlarimiz (yozuvi bormi)."""
+    for gid in list(STATE.get("nophone") or []):
+        try:
+            rows = []
+            async for m in client.iter_messages(int(gid), from_user="me", limit=10):
+                rows.append(f"{m.id}@{m.date.astimezone(TZ):%H:%M} g{m.grouped_id or '-'} "
+                            f"matn={len((m.message or '').strip())}")
+            print(f"[tashxis] {STATE['groups'].get(gid, gid)}: " + " | ".join(rows))
+        except Exception as e:
+            print(f"[tashxis] {gid}: {e!r}")
+
+
 async def log_menu_caption():
     """Tashxis uchun: bugungi menyu yozuvi (asl va havolasiz ko'rinishi) logga."""
     try:
@@ -1496,7 +1509,8 @@ async def run_slot(slot, menu, with_link=True):
             if err is None:
                 d["sent"] += 1
                 STATE.setdefault("last_post", {})[gid] = time.time()
-                print(f"[{slot}] yuborildi: {STATE['groups'].get(gid, gid)}")
+                print(f"[{slot}] yuborildi: {STATE['groups'].get(gid, gid)} "
+                      f"(xabarlar: {[(i, int(t)) for i, t in (sent or [])]})")
                 if sent:
                     asyncio.create_task(verify_caption(gid, sent, slot))
             else:
@@ -1889,6 +1903,7 @@ async def start_client(c):
     await log_groups()
     await seed_last_post()
     asyncio.create_task(log_menu_caption())
+    asyncio.create_task(log_recent_posts())
     asyncio.create_task(slow_loop())
     asyncio.create_task(scan_today_captions())
     asyncio.create_task(activity_once_after_start())
