@@ -539,7 +539,7 @@ async def send_text_only(target, msg, link=None, plain=False):
         raise RuntimeError("rasm taqiqlangan, menyuda matn yo'q")
     text, ents = clean_caption(src)
     if plain:
-        text, ents = strip_links(text, ents, plain == 2)
+        text, ents = strip_links(text, ents, plain >= 2)
     text = add_link(text, link)
     m = await client.send_message(target, text, formatting_entities=ents, parse_mode=None,
                                   link_preview=False)
@@ -553,10 +553,15 @@ async def _send_menu(target, msg, link=None, plain=False):
         peer = await client.get_input_entity(target)
         multi = []
         cap_i = next((i for i, m in enumerate(items) if (m.message or "").strip()), 0)
+        split_text = None
         for i, m in enumerate(items):
             text, ents = clean_caption(m)
             if plain:
-                text, ents = strip_links(text, ents, plain == 2)
+                text, ents = strip_links(text, ents, plain >= 2)
+            if plain == 3:              # rasmlar yozuvsiz, matn keyin alohida xabar
+                if text.strip() and split_text is None:
+                    split_text = (text, ents)
+                text, ents = "", []
             if i == cap_i:
                 text = add_link(text, link)
             multi.append(InputSingleMedia(
@@ -568,11 +573,23 @@ async def _send_menu(target, msg, link=None, plain=False):
             m = getattr(u, "message", None)
             if isinstance(u, (UpdateNewChannelMessage, UpdateNewMessage)) and getattr(m, "id", None):
                 out.append((m.id, bool((getattr(m, "message", "") or "").strip())))
+        if split_text:
+            await asyncio.sleep(3)
+            tm = await client.send_message(target, split_text[0], formatting_entities=split_text[1] or None,
+                                           parse_mode=None, link_preview=False)
+            if tm:
+                out.append((tm.id, True))
         return out
     text, ents = clean_caption(msg)
     if plain:
-        text, ents = strip_links(text, ents, plain == 2)
+        text, ents = strip_links(text, ents, plain >= 2)
     text = add_link(text, link)
+    if has_media(msg) and plain == 3 and text.strip():
+        p = await client.send_file(target, msg.media, caption="", parse_mode=None)
+        await asyncio.sleep(3)
+        t = await client.send_message(target, text, formatting_entities=ents, parse_mode=None,
+                                      link_preview=False)
+        return [(p.id, False)] + ([(t.id, True)] if t else [])
     if has_media(msg):
         m = await client.send_file(target, msg.media, caption=text, formatting_entities=ents,
                                    parse_mode=None)
@@ -912,6 +929,11 @@ async def apply_nolink_env():
                 STATE["nolink"].append(gid)
                 save_state(STATE)
                 print(f"[havola] havolasiz qilindi: {STATE['groups'].get(gid, gid)} ({gid})")
+
+
+async def apply_split_env():
+    for gid in [x.strip() for x in os.environ.get("SPLIT_GROUPS", "").split(",") if x.strip()]:
+        await mark_split(gid, "telefonsiz yozuv ham o'chirilgan")
 
 
 async def apply_nophone_env():
@@ -1371,6 +1393,8 @@ CAPTION_CHECK_SEC = int(os.environ.get("CAPTION_CHECK_SEC", "180"))
 
 def plain_level(gid):
     """0 — o'zgartirmasdan, 1 — havola/@nom qatorlari olinadi, 2 — telefon raqami qatori ham olinadi."""
+    if gid in (STATE.get("split") or []):
+        return 3
     if gid in (STATE.get("nophone") or []):
         return 2
     return 1 if gid in STATE["nolink"] else 0
@@ -1390,6 +1414,26 @@ async def mark_nophone(gid, why):
     try:
         await client.send_message("me", f"📵 {title}: {why}. Bu guruhga endi menyu @nom, havola va "
                                         "telefon raqami qatorisiz ketadi.")
+    except Exception as e:
+        print(f"[havola] xabar yuborilmadi: {e!r}")
+    return True
+
+
+async def mark_split(gid, why):
+    async with STATE_LOCK:
+        lst = STATE.setdefault("split", [])
+        if gid in lst:
+            return False
+        lst.append(gid)
+        for k in ("nolink", "nophone"):
+            if gid not in STATE.setdefault(k, []):
+                STATE[k].append(gid)
+        save_state(STATE)
+    title = STATE["groups"].get(gid, gid)
+    print(f"[havola] {title} ({gid}): {why} — endi rasmlar yozuvsiz, matn alohida xabar bo'lib ketadi")
+    try:
+        await client.send_message("me", f"🧩 {title}: {why}. Bu guruhga endi menyu rasmlari yozuvsiz, "
+                                        "matni esa alohida xabar bo'lib ketadi.")
     except Exception as e:
         print(f"[havola] xabar yuborilmadi: {e!r}")
     return True
@@ -1420,7 +1464,9 @@ async def verify_caption(gid, sent, slot):
         gone = [i for (i, has_text), m in zip(sent, msgs) if has_text and m is None]
         if gone:
             if not await mark_nolink(gid, f"{slot} dagi menyuning yozuvi o'chirildi"):
-                await mark_nophone(gid, f"{slot} dagi havolasiz yozuv ham o'chirildi")
+                if not await mark_nophone(gid, f"{slot} dagi havolasiz yozuv ham o'chirildi"):
+                    if not await mark_split(gid, f"{slot} dagi telefonsiz yozuv ham o'chirildi"):
+                        print(f"[havola] {STATE['groups'].get(gid, gid)}: {slot} — alohida matn ham o'chirildi")
         else:
             print(f"[havola] {STATE['groups'].get(gid, gid)}: {slot} yozuvi joyida")
     except Exception as e:
@@ -1909,6 +1955,7 @@ async def start_client(c):
     await apply_drop_env()
     await apply_nolink_env()
     await apply_nophone_env()
+    await apply_split_env()
     await log_groups()
     await seed_last_post()
     asyncio.create_task(log_menu_caption())
