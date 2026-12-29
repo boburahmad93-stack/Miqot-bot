@@ -391,16 +391,21 @@ _LINK_ENTS = ("MessageEntityUrl", "MessageEntityTextUrl", "MessageEntityMention"
               "InputMessageEntityMentionName")
 
 
-def strip_links(text, ents):
+_PHONE_LINE_RE = re.compile(r"(?:\+?\d[\d\s\-().]{7,}\d)")
+
+
+def strip_links(text, ents, phones=False):
     """Havolasiz guruhlar uchun: t.me/http havola yoki @nom bor qatorlarni olib tashlaydi,
     havola formatlarini o'chiradi, qolgan formatlarni suradi."""
     # havola yoki @nom bor qatorlar butunlay olib tashlanadi (masalan "Buyurtma: @bot")
     spans, pos = [], 0
     for line in (text or "").splitlines(keepends=True):
-        if _STRIP_RE.search(line):
+        if _STRIP_RE.search(line) or (phones and any(
+                sum(ch.isdigit() for ch in m.group()) >= 9 for m in _PHONE_LINE_RE.finditer(line))):
             spans.append((pos, pos + len(line)))
         pos += len(line)
-    keep = [e for e in (ents or []) if type(e).__name__ not in _LINK_ENTS]
+    bad = _LINK_ENTS + (("MessageEntityPhone",) if phones else ())
+    keep = [e for e in (ents or []) if type(e).__name__ not in bad]
     if not spans:
         return text, keep
     u = lambda i: utf16_len(text[:i])
@@ -534,7 +539,7 @@ async def send_text_only(target, msg, link=None, plain=False):
         raise RuntimeError("rasm taqiqlangan, menyuda matn yo'q")
     text, ents = clean_caption(src)
     if plain:
-        text, ents = strip_links(text, ents)
+        text, ents = strip_links(text, ents, plain == 2)
     text = add_link(text, link)
     m = await client.send_message(target, text, formatting_entities=ents, parse_mode=None,
                                   link_preview=False)
@@ -551,7 +556,7 @@ async def _send_menu(target, msg, link=None, plain=False):
         for i, m in enumerate(items):
             text, ents = clean_caption(m)
             if plain:
-                text, ents = strip_links(text, ents)
+                text, ents = strip_links(text, ents, plain == 2)
             if i == cap_i:
                 text = add_link(text, link)
             multi.append(InputSingleMedia(
@@ -566,7 +571,7 @@ async def _send_menu(target, msg, link=None, plain=False):
         return out
     text, ents = clean_caption(msg)
     if plain:
-        text, ents = strip_links(text, ents)
+        text, ents = strip_links(text, ents, plain == 2)
     text = add_link(text, link)
     if has_media(msg):
         m = await client.send_file(target, msg.media, caption=text, formatting_entities=ents,
@@ -841,7 +846,7 @@ async def on_saved(event):
             await event.reply("Bunday raqam yo'q. Avval #guruhlar deb yozing.")
             return
         try:
-            await send_menu(int(item["id"]), menu, await link_for(item["id"]), item["id"] in STATE["nolink"])
+            await send_menu(int(item["id"]), menu, await link_for(item["id"]), plain_level(item["id"]))
             await event.reply(f"✅ Sinov yuborildi: {item['title']}")
         except Exception as e:
             await event.reply(f"❌ Yuborilmadi ({item['title']}): {reason(e)}")
@@ -907,6 +912,11 @@ async def apply_nolink_env():
                 STATE["nolink"].append(gid)
                 save_state(STATE)
                 print(f"[havola] havolasiz qilindi: {STATE['groups'].get(gid, gid)} ({gid})")
+
+
+async def apply_nophone_env():
+    for gid in [x.strip() for x in os.environ.get("NOPHONE_GROUPS", "").split(",") if x.strip()]:
+        await mark_nophone(gid, "menyu yozuvi havolasiz ham o'chirilgan")
 
 
 async def apply_drop_env():
@@ -1273,7 +1283,7 @@ async def slow_loop():
                     continue
                 link = await link_for(gid) if it["with_link"] else None
                 try:
-                    sent = await send_menu(int(gid), msg, link, gid in STATE["nolink"])
+                    sent = await send_menu(int(gid), msg, link, plain_level(gid))
                     async with STATE_LOCK:
                         q.pop(0)
                         STATE.setdefault("last_post", {})[gid] = time.time()
@@ -1311,6 +1321,7 @@ async def log_menu_caption():
         plain, _ = strip_links(text, ents)
         print("[menyu] asl yozuv: " + text.replace("\n", " ⏎ "))
         print("[menyu] havolasiz: " + plain.replace("\n", " ⏎ "))
+        print("[menyu] telefonsiz: " + strip_links(text, ents, True)[0].replace("\n", " ⏎ "))
         print("[menyu] formatlar: " + ", ".join(sorted({type(e).__name__ for e in (ents or [])})))
     except Exception as e:
         print(f"[menyu] {e!r}")
@@ -1334,6 +1345,32 @@ async def seed_last_post():
 
 # ---------- havolali yozuv o'chirilganini tekshirish ----------
 CAPTION_CHECK_SEC = int(os.environ.get("CAPTION_CHECK_SEC", "180"))
+
+
+def plain_level(gid):
+    """0 — o'zgartirmasdan, 1 — havola/@nom qatorlari olinadi, 2 — telefon raqami qatori ham olinadi."""
+    if gid in (STATE.get("nophone") or []):
+        return 2
+    return 1 if gid in STATE["nolink"] else 0
+
+
+async def mark_nophone(gid, why):
+    async with STATE_LOCK:
+        lst = STATE.setdefault("nophone", [])
+        if gid in lst:
+            return False
+        lst.append(gid)
+        if gid not in STATE["nolink"]:
+            STATE["nolink"].append(gid)
+        save_state(STATE)
+    title = STATE["groups"].get(gid, gid)
+    print(f"[havola] {title} ({gid}): {why} — endi telefon raqami qatori ham olinadi")
+    try:
+        await client.send_message("me", f"📵 {title}: {why}. Bu guruhga endi menyu @nom, havola va "
+                                        "telefon raqami qatorisiz ketadi.")
+    except Exception as e:
+        print(f"[havola] xabar yuborilmadi: {e!r}")
+    return True
 
 
 async def mark_nolink(gid, why):
@@ -1361,7 +1398,7 @@ async def verify_caption(gid, sent, slot):
         gone = [i for (i, has_text), m in zip(sent, msgs) if has_text and m is None]
         if gone:
             if not await mark_nolink(gid, f"{slot} dagi menyuning yozuvi o'chirildi"):
-                print(f"[havola] {STATE['groups'].get(gid, gid)} ({gid}): {slot} — havolasiz yozuv ham o'chirildi")
+                await mark_nophone(gid, f"{slot} dagi havolasiz yozuv ham o'chirildi")
         else:
             print(f"[havola] {STATE['groups'].get(gid, gid)}: {slot} yozuvi joyida")
     except Exception as e:
@@ -1441,12 +1478,12 @@ async def run_slot(slot, menu, with_link=True):
         sent = None
         link = await link_for(gid) if with_link else None
         try:
-            sent = await send_menu(int(gid), menu, link, gid in STATE["nolink"])
+            sent = await send_menu(int(gid), menu, link, plain_level(gid))
         except errors.FloodWaitError as e:
             if e.seconds <= 600:
                 await asyncio.sleep(e.seconds + 5)
                 try:
-                    sent = await send_menu(int(gid), menu, link, gid in STATE["nolink"])
+                    sent = await send_menu(int(gid), menu, link, plain_level(gid))
                 except Exception as e2:
                     err = e2
             else:
@@ -1788,7 +1825,7 @@ async def group_stats_text(top=None):
         tag = STATE["tags"].get(gid)
         st = src.get(tag, {}) if tag else {}
         rows.append((st.get("orders", 0), st.get("users", 0), st.get("buyers", 0), title,
-                     gid in STATE["nolink"]))
+                     plain_level(gid)))
     if not rows:
         return None
     rows.sort(key=lambda r: (-r[0], -r[1], r[3]))
@@ -1848,6 +1885,7 @@ async def start_client(c):
     await apply_watch_only_env()
     await apply_drop_env()
     await apply_nolink_env()
+    await apply_nophone_env()
     await log_groups()
     await seed_last_post()
     asyncio.create_task(log_menu_caption())
