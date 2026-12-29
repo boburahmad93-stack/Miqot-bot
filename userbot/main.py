@@ -41,7 +41,8 @@ from aiohttp import web
 from telethon import TelegramClient, events, errors, utils
 from telethon.sessions import StringSession
 from telethon.tl.functions.messages import SendMultiMediaRequest
-from telethon.tl.types import Channel, Chat, InputSingleMedia, User
+from telethon.tl.types import (Channel, Chat, InputSingleMedia, User, UpdateNewChannelMessage,
+                               UpdateNewMessage)
 
 import kuzatuv
 
@@ -320,6 +321,7 @@ HELP = (
     "#holat — bugungi holat\n"
     "#hisobot — qaysi guruhdan nechta odam botga kirdi va buyurtma berdi\n"
     "#faollik — guruhlar faolligi: a'zolar, so'nggi 7 kunlik xabarlar, faol soatlar (#faollik 14 — 14 kun)\n"
+    "#havola_tekshir — bugungi menyular yozuvi o'chirilganmi tekshiradi (o'chganlariga keyin havolasiz)\n"
     "#havolasiz 3 — 3-guruhga havolasiz yuborish (havola taqiqlangan guruhlar uchun)\n"
     "#havolali 3 — havolani qaytarish\n"
     "#kuzatuv — guruhlarda ovqat/dastavka/ziyofat so'raganlarni kuzatish holati "
@@ -466,13 +468,14 @@ NO_MEDIA_ERRORS = tuple(e for e in (getattr(errors, n, None) for n in (
 
 async def send_menu(target, msg, link=None):
     try:
-        await _send_menu(target, msg, link)
+        return await _send_menu(target, msg, link)
     except (errors.MediaCaptionTooLongError, errors.MessageTooLongError):
         if not link:
             raise
         await _send_menu(target, msg, None)   # izoh juda uzun — havolasiz yuboramiz
+        return []
     except NO_MEDIA_ERRORS:
-        await send_text_only(target, msg, link)   # guruhda rasm taqiqlangan — faqat matn
+        return await send_text_only(target, msg, link)   # guruhda rasm taqiqlangan — faqat matn
 
 
 async def send_text_only(target, msg, link=None):
@@ -483,9 +486,10 @@ async def send_text_only(target, msg, link=None):
         raise RuntimeError("rasm taqiqlangan, menyuda matn yo'q")
     text, ents = clean_caption(src)
     text = add_link(text, link)
-    await client.send_message(target, text, formatting_entities=ents, parse_mode=None,
-                              link_preview=False)
+    m = await client.send_message(target, text, formatting_entities=ents, parse_mode=None,
+                                  link_preview=False)
     print(f"Rasmsiz (faqat matn) yuborildi: {target}")
+    return [(m.id, True)] if m else []
 
 
 async def _send_menu(target, msg, link=None):
@@ -501,16 +505,22 @@ async def _send_menu(target, msg, link=None):
             multi.append(InputSingleMedia(
                 media=utils.get_input_media(m.media), message=text,
                 random_id=random.randrange(-2 ** 63, 2 ** 63), entities=ents or None))
-        await client(SendMultiMediaRequest(peer=peer, multi_media=multi))
-        return
+        res = await client(SendMultiMediaRequest(peer=peer, multi_media=multi))
+        out = []
+        for u in getattr(res, "updates", []) or []:
+            m = getattr(u, "message", None)
+            if isinstance(u, (UpdateNewChannelMessage, UpdateNewMessage)) and getattr(m, "id", None):
+                out.append((m.id, bool((getattr(m, "message", "") or "").strip())))
+        return out
     text, ents = clean_caption(msg)
     text = add_link(text, link)
     if has_media(msg):
-        await client.send_file(target, msg.media, caption=text, formatting_entities=ents,
-                               parse_mode=None)
+        m = await client.send_file(target, msg.media, caption=text, formatting_entities=ents,
+                                   parse_mode=None)
     else:
-        await client.send_message(target, text, formatting_entities=ents, parse_mode=None,
-                                  link_preview=False)
+        m = await client.send_message(target, text, formatting_entities=ents, parse_mode=None,
+                                      link_preview=False)
+    return [(m.id, bool(text.strip()))] if m else []
 
 
 def next_slot_text(breakfast=None):
@@ -1055,6 +1065,10 @@ async def watch_command(event, text, low):
         await event.reply((f"✅ {cat}: {verb}: " + ", ".join(kuzatuv.show(x) for x in done)) if done
                           else "Hech narsa o'zgarmadi (so'z allaqachon bor yoki topilmadi). Ro'yxat: #sozlar")
         return True
+    if low.startswith("#havola_tekshir"):
+        await event.reply("Tekshiryapman, bir-ikki daqiqa…")
+        asyncio.create_task(scan_today_captions(event))
+        return True
     if low.startswith("#kuzat_qosh") or low.startswith("#kuzat_olib"):
         add = low.startswith("#kuzat_qosh")
         if not STATE["listing"]:
@@ -1144,6 +1158,80 @@ def reason(e):
     return type(e).__name__
 
 
+# ---------- havolali yozuv o'chirilganini tekshirish ----------
+CAPTION_CHECK_SEC = int(os.environ.get("CAPTION_CHECK_SEC", "180"))
+
+
+async def mark_nolink(gid, why):
+    async with STATE_LOCK:
+        if gid in STATE["nolink"]:
+            return False
+        STATE["nolink"].append(gid)
+        save_state(STATE)
+    title = STATE["groups"].get(gid, gid)
+    print(f"[havola] {title} ({gid}): {why} — endi havolasiz yuboriladi")
+    try:
+        await client.send_message("me", f"🚫 {title}: {why}. Bu guruhga endi menyu havolasiz ketadi.\n"
+                                        "Qaytarish: #guruhlar, keyin #havolali N")
+    except Exception as e:
+        print(f"[havola] xabar yuborilmadi: {e!r}")
+    return True
+
+
+async def verify_caption(gid, sent, slot):
+    """Yuborilgandan bir necha daqiqa keyin: havolali yozuv o'chirilganmi?"""
+    await asyncio.sleep(CAPTION_CHECK_SEC)
+    try:
+        ids = [i for i, _ in sent]
+        msgs = await client.get_messages(int(gid), ids=ids)
+        gone = [i for (i, has_text), m in zip(sent, msgs) if has_text and m is None]
+        if gone:
+            await mark_nolink(gid, f"{slot} dagi menyuning yozuvi (havolali) o'chirildi")
+    except Exception as e:
+        print(f"[havola] tekshirib bo'lmadi ({gid}): {e!r}")
+
+
+async def scan_today_captions(reply_to=None):
+    """Bugun yuborilgan menyularni tekshiradi: yozuvsiz qolgan albom yoki butunlay o'chgan post
+    bo'lsa, guruh havolasiz ro'yxatiga qo'shiladi."""
+    d = day_state(STATE)
+    start = slot_dt(now(), "00:00")
+    menu_gids = set()
+    for slot, gl in (d.get("slots") or {}).items():
+        if not slot.startswith("elon"):
+            menu_gids.update(gl)
+    marked, ok = [], 0
+    for gid in list(STATE["groups"]):
+        if gid in STATE["nolink"] or gid in d.get("fails", {}) or gid not in menu_gids:
+            continue
+        try:
+            mine = [m async for m in client.iter_messages(int(gid), from_user="me", limit=60)
+                    if m.date and m.date >= start]
+        except Exception as e:
+            print(f"[havola] {gid} o'qib bo'lmadi: {e!r}")
+            continue
+        albums = {}
+        for m in mine:
+            if m.grouped_id:
+                albums.setdefault(m.grouped_id, []).append(m)
+        bad = [g for g, items in albums.items() if not any((x.message or "").strip() for x in items)]
+        if bad:
+            if await mark_nolink(gid, "bugungi menyu rasmlari qoldi, yozuvi (havolali) o'chirilgan"):
+                marked.append(STATE["groups"].get(gid, gid))
+        elif not mine:
+            if await mark_nolink(gid, "bugungi menyu butunlay o'chirilgan"):
+                marked.append(STATE["groups"].get(gid, gid))
+        else:
+            ok += 1
+        await asyncio.sleep(2)
+    msg = (f"🔍 Bugungi menyular tekshirildi. Havolasiz ro'yxatga qo'shildi: {len(marked)} ta"
+           + (":\n- " + "\n- ".join(marked) if marked else "") + f"\nYozuvi joyida: {ok} ta guruh.")
+    print("[havola] " + msg.replace("\n", " | "))
+    if reply_to is not None:
+        await reply_to.reply(msg)
+    return marked
+
+
 async def run_slot(slot, menu, with_link=True):
     """Bitta vaqt aylanishi: tanlangan guruhlarga birma-bir, orasida tanaffus."""
     gids = list(STATE["groups"].keys())
@@ -1166,14 +1254,15 @@ async def run_slot(slot, menu, with_link=True):
             await asyncio.sleep(random.randint(PAUSE_MIN, PAUSE_MAX))
         first = False
         err = None
+        sent = None
         link = await link_for(gid) if with_link else None
         try:
-            await send_menu(int(gid), menu, link)
+            sent = await send_menu(int(gid), menu, link)
         except errors.FloodWaitError as e:
             if e.seconds <= 600:
                 await asyncio.sleep(e.seconds + 5)
                 try:
-                    await send_menu(int(gid), menu, link)
+                    sent = await send_menu(int(gid), menu, link)
                 except Exception as e2:
                     err = e2
             else:
@@ -1186,6 +1275,8 @@ async def run_slot(slot, menu, with_link=True):
             if err is None:
                 d["sent"] += 1
                 print(f"[{slot}] yuborildi: {STATE['groups'].get(gid, gid)}")
+                if link and sent:
+                    asyncio.create_task(verify_caption(gid, sent, slot))
             else:
                 d["fails"][gid] = f"{STATE['groups'].get(gid, gid)}: {reason(err)}"
                 print(f"[{slot}] {gid} yuborilmadi: {err!r}")
@@ -1572,6 +1663,7 @@ async def start_client(c):
     await apply_watch_only_env()
     await apply_drop_env()
     await log_groups()
+    asyncio.create_task(scan_today_captions())
     asyncio.create_task(activity_once_after_start())
 
 
