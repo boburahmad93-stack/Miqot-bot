@@ -801,6 +801,25 @@ async def bot_alert(html_text):
         return False
 
 
+async def apply_watch_only_env():
+    """WATCH_ONLY o'zgaruvchisidagi guruhlarni (t.me nomi, vergul bilan) faqat kuzatishga o'tkazadi:
+    menyu/reklama ro'yxatidan olinadi, kuzatuv qoladi."""
+    names = [x.strip().split("/")[-1].lstrip("@") for x in os.environ.get("WATCH_ONLY", "").split(",") if x.strip()]
+    for name in names:
+        try:
+            ent = await client.get_entity(name)
+            gid = str(utils.get_peer_id(ent))
+            title = getattr(ent, "title", name)
+            async with STATE_LOCK:
+                was = STATE["groups"].pop(gid, None)
+                STATE["watch"]["only"][gid] = title
+                save_state(STATE)
+            print(f"[kuzatuv] faqat kuzatiladi: {title} ({gid}, @{name})"
+                  + (" — menyu/reklama ro'yxatidan olindi" if was else ""))
+        except Exception as e:
+            print(f"[kuzatuv] WATCH_ONLY {name}: topilmadi ({e!r})")
+
+
 async def bot_alert_test_once():
     """Yangi o'rnatilgandan keyin bir marta: bot orqali sinov xabari."""
     if STATE["watch"].get("bot_test_done"):
@@ -1504,6 +1523,7 @@ async def start_client(c):
     print(f"Menyu vaqtlari: {SLOTS}; reklama vaqtlari: {ad_slots()}")
     asyncio.create_task(ad_auto_loop())
     asyncio.create_task(bot_alert_test_once())
+    await apply_watch_only_env()
     asyncio.create_task(activity_once_after_start())
 
 
