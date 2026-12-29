@@ -386,6 +386,44 @@ def clean_caption(m):
     return text[mt.end():], out
 
 
+_STRIP_RE = re.compile(r"(?:https?://)?(?:t\.me|telegram\.me|wa\.me)/\S*|https?://\S+|@(?=[A-Za-z]\w{3,})", re.I)
+_LINK_ENTS = ("MessageEntityUrl", "MessageEntityTextUrl", "MessageEntityMention", "MessageEntityMentionName",
+              "InputMessageEntityMentionName")
+
+
+def strip_links(text, ents):
+    """Havolasiz guruhlar uchun: matndan t.me/http havolalarni olib tashlaydi, @nom dagi @ ni olib
+    tashlaydi (nom oddiy matn bo'lib qoladi), havola formatlarini o'chiradi, qolgan formatlarni suradi."""
+    spans = [(m.start(), m.end()) for m in _STRIP_RE.finditer(text or "")]
+    keep = [e for e in (ents or []) if type(e).__name__ not in _LINK_ENTS]
+    if not spans:
+        return text, keep
+    u = lambda i: utf16_len(text[:i])
+    uspans = [(u(a), u(b)) for a, b in spans]
+    out_ents = []
+    for e in keep:
+        start, end = e.offset, e.offset + e.length
+        def shift(x):
+            d = 0
+            for a, b in uspans:
+                if b <= x:
+                    d += b - a
+                elif a < x:
+                    d += x - a
+            return x - d
+        ns, ne = shift(start), shift(end)
+        if ne > ns:
+            e = copy.copy(e)
+            e.offset, e.length = ns, ne - ns
+            out_ents.append(e)
+    pieces, last = [], 0
+    for a, b in spans:
+        pieces.append(text[last:a])
+        last = b
+    pieces.append(text[last:])
+    return "".join(pieces), out_ents
+
+
 def has_media(m):
     return bool(m.media) and not getattr(m, "web_preview", None)
 
@@ -466,25 +504,30 @@ NO_MEDIA_ERRORS = tuple(e for e in (getattr(errors, n, None) for n in (
     "ChatSendDocsForbiddenError")) if e)
 
 
-async def send_menu(target, msg, link=None):
+async def send_menu(target, msg, link=None, plain=False):
+    """plain=True — havolasiz guruh: havola ham, yozuvdagi @nom va t.me havolalar ham olib tashlanadi."""
+    if plain:
+        link = None
     try:
-        return await _send_menu(target, msg, link)
+        return await _send_menu(target, msg, link, plain)
     except (errors.MediaCaptionTooLongError, errors.MessageTooLongError):
         if not link:
             raise
-        await _send_menu(target, msg, None)   # izoh juda uzun — havolasiz yuboramiz
+        await _send_menu(target, msg, None, plain)   # izoh juda uzun — havolasiz yuboramiz
         return []
     except NO_MEDIA_ERRORS:
-        return await send_text_only(target, msg, link)   # guruhda rasm taqiqlangan — faqat matn
+        return await send_text_only(target, msg, link, plain)   # guruhda rasm taqiqlangan — faqat matn
 
 
-async def send_text_only(target, msg, link=None):
+async def send_text_only(target, msg, link=None, plain=False):
     """Rasm taqiqlangan guruh uchun: menyu/reklamaning faqat matni (formatlari bilan)."""
     items = await album_of(msg) if has_media(msg) else [msg]
     src = next((m for m in items if (m.message or "").strip()), None)
     if src is None:
         raise RuntimeError("rasm taqiqlangan, menyuda matn yo'q")
     text, ents = clean_caption(src)
+    if plain:
+        text, ents = strip_links(text, ents)
     text = add_link(text, link)
     m = await client.send_message(target, text, formatting_entities=ents, parse_mode=None,
                                   link_preview=False)
@@ -492,7 +535,7 @@ async def send_text_only(target, msg, link=None):
     return [(m.id, True)] if m else []
 
 
-async def _send_menu(target, msg, link=None):
+async def _send_menu(target, msg, link=None, plain=False):
     items = await album_of(msg)
     if len(items) > 1:
         peer = await client.get_input_entity(target)
@@ -500,6 +543,8 @@ async def _send_menu(target, msg, link=None):
         cap_i = next((i for i, m in enumerate(items) if (m.message or "").strip()), 0)
         for i, m in enumerate(items):
             text, ents = clean_caption(m)
+            if plain:
+                text, ents = strip_links(text, ents)
             if i == cap_i:
                 text = add_link(text, link)
             multi.append(InputSingleMedia(
@@ -513,6 +558,8 @@ async def _send_menu(target, msg, link=None):
                 out.append((m.id, bool((getattr(m, "message", "") or "").strip())))
         return out
     text, ents = clean_caption(msg)
+    if plain:
+        text, ents = strip_links(text, ents)
     text = add_link(text, link)
     if has_media(msg):
         m = await client.send_file(target, msg.media, caption=text, formatting_entities=ents,
@@ -787,7 +834,7 @@ async def on_saved(event):
             await event.reply("Bunday raqam yo'q. Avval #guruhlar deb yozing.")
             return
         try:
-            await send_menu(int(item["id"]), menu, await link_for(item["id"]))
+            await send_menu(int(item["id"]), menu, await link_for(item["id"]), item["id"] in STATE["nolink"])
             await event.reply(f"✅ Sinov yuborildi: {item['title']}")
         except Exception as e:
             await event.reply(f"❌ Yuborilmadi ({item['title']}): {reason(e)}")
@@ -843,6 +890,16 @@ async def log_groups():
             print(f"[guruh] {gid} | {title} | {link} | {kind}")
         except Exception as e:
             print(f"[guruh] {gid} | {title} | TOPILMADI ({type(e).__name__}) | {kind}")
+
+
+async def apply_nolink_env():
+    """NOLINK_GROUPS o'zgaruvchisidagi guruh id'larini havolasiz ro'yxatga qo'shadi."""
+    for gid in [x.strip() for x in os.environ.get("NOLINK_GROUPS", "").split(",") if x.strip()]:
+        async with STATE_LOCK:
+            if gid not in STATE["nolink"]:
+                STATE["nolink"].append(gid)
+                save_state(STATE)
+                print(f"[havola] havolasiz qilindi: {STATE['groups'].get(gid, gid)} ({gid})")
 
 
 async def apply_drop_env():
@@ -1209,7 +1266,7 @@ async def slow_loop():
                     continue
                 link = await link_for(gid) if it["with_link"] else None
                 try:
-                    sent = await send_menu(int(gid), msg, link)
+                    sent = await send_menu(int(gid), msg, link, gid in STATE["nolink"])
                     async with STATE_LOCK:
                         q.pop(0)
                         STATE.setdefault("last_post", {})[gid] = time.time()
@@ -1354,12 +1411,12 @@ async def run_slot(slot, menu, with_link=True):
         sent = None
         link = await link_for(gid) if with_link else None
         try:
-            sent = await send_menu(int(gid), menu, link)
+            sent = await send_menu(int(gid), menu, link, gid in STATE["nolink"])
         except errors.FloodWaitError as e:
             if e.seconds <= 600:
                 await asyncio.sleep(e.seconds + 5)
                 try:
-                    sent = await send_menu(int(gid), menu, link)
+                    sent = await send_menu(int(gid), menu, link, gid in STATE["nolink"])
                 except Exception as e2:
                     err = e2
             else:
@@ -1760,6 +1817,7 @@ async def start_client(c):
     asyncio.create_task(bot_alert_test_once())
     await apply_watch_only_env()
     await apply_drop_env()
+    await apply_nolink_env()
     await log_groups()
     await seed_last_post()
     asyncio.create_task(slow_loop())
