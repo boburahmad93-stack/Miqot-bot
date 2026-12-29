@@ -801,6 +801,20 @@ async def bot_alert(html_text):
         return False
 
 
+async def log_groups():
+    """Logga guruhlar ro'yxati: id, nom, t.me havolasi (muammoli guruhni topish uchun)."""
+    rows = [(g, t, "menyu") for g, t in STATE["groups"].items()] + \
+           [(g, t, "faqat kuzatuv") for g, t in STATE["watch"]["only"].items()]
+    for gid, title, kind in rows:
+        try:
+            ent = await client.get_entity(int(gid))
+            uname = getattr(ent, "username", None)
+            link = f"t.me/{uname}" if uname else "havola yo'q (yopiq guruh)"
+            print(f"[guruh] {gid} | {title} | {link} | {kind}")
+        except Exception as e:
+            print(f"[guruh] {gid} | {title} | TOPILMADI ({type(e).__name__}) | {kind}")
+
+
 async def apply_watch_only_env():
     """WATCH_ONLY o'zgaruvchisidagi guruhlarni (t.me nomi, vergul bilan) faqat kuzatishga o'tkazadi:
     menyu/reklama ro'yxatidan olinadi, kuzatuv qoladi."""
@@ -1524,6 +1538,7 @@ async def start_client(c):
     asyncio.create_task(ad_auto_loop())
     asyncio.create_task(bot_alert_test_once())
     await apply_watch_only_env()
+    await log_groups()
     asyncio.create_task(activity_once_after_start())
 
 
