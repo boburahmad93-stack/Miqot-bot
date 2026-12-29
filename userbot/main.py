@@ -66,6 +66,8 @@ def ad_slots():
     auto = STATE.get("ad_slots") or []
     if len(auto) != AD_COUNT:          # soni o'zgargan bo'lsa, Railway'dagi AD_SLOTS ishlatiladi
         auto = ENV_AD_SLOTS
+    if AD_COUNT <= 0:                  # faqat doimiy vaqtlar (AD_FIXED)
+        auto = []
     return sorted(set(auto) | set(AD_FIXED), key=_mins)
 AD_LATE_MIN = 60   # reklama vaqtidan bir soatdan ko'p kechiksa, o'tkazib yuboriladi
 PAUSE_MIN = int(os.environ.get("PAUSE_MIN", "60"))
@@ -1088,6 +1090,9 @@ async def ad_auto_loop():
     """Haftada bir marta (tunda soat 3 da) reklama vaqtlarini faollikka qarab yangilaydi.
     Hali bir marta ham hisoblanmagan bo'lsa, ishga tushgandan bir necha daqiqa keyin."""
     await asyncio.sleep(120)
+    if os.environ.get("AD_AUTO", "1") == "0" or AD_COUNT <= 0:
+        print("Reklama vaqtlarini avtomatik yangilash o'chirilgan")
+        return
     while True:
         try:
             last = STATE.get("ad_auto_at")
