@@ -392,9 +392,14 @@ _LINK_ENTS = ("MessageEntityUrl", "MessageEntityTextUrl", "MessageEntityMention"
 
 
 def strip_links(text, ents):
-    """Havolasiz guruhlar uchun: matndan t.me/http havolalarni olib tashlaydi, @nom dagi @ ni olib
-    tashlaydi (nom oddiy matn bo'lib qoladi), havola formatlarini o'chiradi, qolgan formatlarni suradi."""
-    spans = [(m.start(), m.end()) for m in _STRIP_RE.finditer(text or "")]
+    """Havolasiz guruhlar uchun: t.me/http havola yoki @nom bor qatorlarni olib tashlaydi,
+    havola formatlarini o'chiradi, qolgan formatlarni suradi."""
+    # havola yoki @nom bor qatorlar butunlay olib tashlanadi (masalan "Buyurtma: @bot")
+    spans, pos = [], 0
+    for line in (text or "").splitlines(keepends=True):
+        if _STRIP_RE.search(line):
+            spans.append((pos, pos + len(line)))
+        pos += len(line)
     keep = [e for e in (ents or []) if type(e).__name__ not in _LINK_ENTS]
     if not spans:
         return text, keep
