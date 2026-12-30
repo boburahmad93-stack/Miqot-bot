@@ -10722,6 +10722,56 @@ def resend_cards_from_env():
         except Exception as e:
             print(f"resent_cards.json yozilmadi: {e}")
 
+BULK_DELIVERED_FILE = os.path.join(DATA_DIR, "bulk_delivered.json")
+
+def bulk_deliver_from_env():
+    """Bir kunlik buyurtmalarni jim "Yetkazildi" qilish (mijozga xabar YUBORILMAYDI).
+    MARK_DELIVERED_DAY="2026-12-30" — o'sha kunning bekor qilinmagan, hali yetkazilmagan
+    buyurtmalari. Keshbek odatdagidek yoziladi. Har kun faqat bir marta bajariladi."""
+    days = [d.strip() for d in (os.environ.get("MARK_DELIVERED_DAY") or "").split(",") if d.strip()]
+    if not days:
+        return
+    try:
+        with open(BULK_DELIVERED_FILE, encoding="utf-8") as f:
+            done = set(json.load(f))
+    except Exception:
+        done = set()
+    todo = [d for d in days if d not in done]
+    if not todo:
+        return
+    marked, total_cb, users = [], 0.0, []
+    with DATA_LOCK:
+        orders = load_orders()
+        for o in orders:
+            if o.get("day_key") not in todo or is_cancelled(o) or o.get("status") == "Yetkazildi":
+                continue
+            o["status"] = "Yetkazildi"
+            if not o.get("delivered_at"):
+                o["delivered_at"] = int(time.time())
+            try:
+                earned, _bal = credit_order_cashback(o)
+            except Exception as e:
+                earned = 0.0
+                print(f"Jim yetkazildi: #{o.get('daily_number')} keshbek xatosi: {e}")
+            total_cb += earned
+            marked.append(o.get("daily_number"))
+            users.append(o.get("user_id"))
+        save_orders(orders)
+    for uid in users:
+        try:
+            mark_delivered_user(uid)
+            winback_reset(uid)
+        except Exception:
+            pass
+    done.update(todo)
+    try:
+        with open(BULK_DELIVERED_FILE, "w", encoding="utf-8") as f:
+            json.dump(sorted(done), f)
+    except Exception as e:
+        print(f"bulk_delivered.json yozilmadi: {e}")
+    print(f"Jim yetkazildi {','.join(todo)}: {len(marked)} ta buyurtma {sorted(marked)}, "
+          f"keshbek jami {total_cb:.2f}")
+
 if __name__ == "__main__":
     migrate_builder_category()
     qoshildi = backfill_users_from_history()
@@ -10729,6 +10779,7 @@ if __name__ == "__main__":
         print(f"Eski buyurtmalardan {qoshildi} ta mijoz ro'yxatga qo'shildi.")
     threading.Thread(target=run_bot_polling, daemon=True).start()
     threading.Thread(target=resend_cards_from_env, daemon=True).start()
+    bulk_deliver_from_env()
     threading.Thread(target=daily_report_scheduler, daemon=True).start()
     threading.Thread(target=winback_scheduler, daemon=True).start()
     threading.Thread(target=friday_scheduler, daemon=True).start()
