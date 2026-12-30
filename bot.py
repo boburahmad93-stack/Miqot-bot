@@ -10671,12 +10671,64 @@ we may contact you by phone or message about your order; and you may cancel by c
 def run_bot_polling():
     bot.infinity_polling()
 
+RESENT_CARDS_FILE = os.path.join(DATA_DIR, "resent_cards.json")
+
+def resend_cards_from_env():
+    """Yetib bormagan buyurtma kartasini bir marta qayta yuborish.
+    RESEND_CARDS="2026-12-30:4,2026-12-30:5" — kun va o'sha kungi buyurtma raqami.
+    Har biri faqat bir marta yuboriladi (resent_cards.json da belgilanadi)."""
+    raw = (os.environ.get("RESEND_CARDS") or "").strip()
+    if not raw:
+        return
+    try:
+        with open(RESENT_CARDS_FILE, encoding="utf-8") as f:
+            done = set(json.load(f))
+    except Exception:
+        done = set()
+    orders = load_orders()
+    changed = False
+    for item in raw.split(","):
+        item = item.strip()
+        if not item or item in done or ":" not in item:
+            continue
+        day, no = item.rsplit(":", 1)
+        if not no.isdigit():
+            continue
+        order = next((o for o in orders
+                      if o.get("day_key") == day and o.get("daily_number") == int(no)), None)
+        if not order:
+            print(f"Qayta yuborish: {item} topilmadi")
+            continue
+        try:
+            text = order_card_text(order)
+            kb = status_keyboard(order)
+        except Exception as e:
+            print(f"Qayta yuborish: {item} kartasini tuzib bo'lmadi: {e}")
+            continue
+        for rid in notify_recipients():
+            if order.get("latitude") is not None:
+                try:
+                    bot.send_location(rid, order["latitude"], order["longitude"])
+                except Exception as e:
+                    print(f"Qayta yuborish joylashuvi xato ({rid}): {e}")
+            sent = send_order_card(rid, text, order, kb)
+            print(f"Qayta yuborish {item} -> {rid}: {'yetdi' if sent else 'yetmadi'}")
+        done.add(item)
+        changed = True
+    if changed:
+        try:
+            with open(RESENT_CARDS_FILE, "w", encoding="utf-8") as f:
+                json.dump(sorted(done), f)
+        except Exception as e:
+            print(f"resent_cards.json yozilmadi: {e}")
+
 if __name__ == "__main__":
     migrate_builder_category()
     qoshildi = backfill_users_from_history()
     if qoshildi:
         print(f"Eski buyurtmalardan {qoshildi} ta mijoz ro'yxatga qo'shildi.")
     threading.Thread(target=run_bot_polling, daemon=True).start()
+    threading.Thread(target=resend_cards_from_env, daemon=True).start()
     threading.Thread(target=daily_report_scheduler, daemon=True).start()
     threading.Thread(target=winback_scheduler, daemon=True).start()
     threading.Thread(target=friday_scheduler, daemon=True).start()
