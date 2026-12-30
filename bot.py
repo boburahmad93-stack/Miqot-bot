@@ -3298,18 +3298,37 @@ def notify_owner_new_order(order):
                 bot.send_location(recipient_id, order["latitude"], order["longitude"])
             except Exception as e:
                 print(f"Joylashuv yuborishda xato ({recipient_id}): {e}")
+        send_order_card(recipient_id, text, order, kb)
+
+def _button_user_error(e):
+    """Telegram 'Mijozga yozish' tugmasini qabul qilmadi (maxfiylik yoki noto'g'ri id)."""
+    return "BUTTON_USER" in str(e)
+
+def send_order_card(recipient_id, text, order, kb):
+    """Buyurtma kartasini yuboradi. Biror tugma rad etilsa ham, matn albatta yetib borsin:
+    avval to'liq, keyin 'Mijozga yozish'siz, oxirida tugmasiz yuboramiz."""
+    tries = [kb]
+    if kb is not None:
         try:
-            sent = bot.send_message(recipient_id, text, reply_markup=kb)
+            tries.append(status_keyboard(order, include_contact=False))
+        except Exception:
+            pass
+        tries.append(None)
+    last = None
+    for i, markup in enumerate(tries):
+        try:
+            sent = bot.send_message(recipient_id, text, reply_markup=markup)
             register_order_reply_target(recipient_id, sent, order)
+            return sent
         except Exception as e:
-            print(f"Buyurtma matnini yuborishda xato ({recipient_id}): {e}")
-            if "BUTTON_USER_PRIVACY_RESTRICTED" in str(e):
-                try:
-                    fallback_kb = status_keyboard(order, include_contact=False) if kb is not None else None
-                    sent = bot.send_message(recipient_id, text, reply_markup=fallback_kb)
-                    register_order_reply_target(recipient_id, sent, order)
-                except Exception as e2:
-                    print(f"Qayta urinishda ham xato ({recipient_id}): {e2}")
+            last = e
+            print(f"Buyurtma matnini yuborishda xato ({recipient_id}), urinish {i + 1}: {e}")
+    try:
+        bot.send_message(recipient_id,
+            f"⚠️ #{order.get('daily_number', '?')} buyurtma kartasi yuborilmadi: {last}")
+    except Exception:
+        pass
+    return None
 
 def register_order_reply_target(recipient_id, sent_message, order):
     """Buyurtma xabariga Reply qilinganda javob mijozga borishi uchun eslab qo'yamiz."""
@@ -3345,7 +3364,7 @@ def refresh_order_card(call, order):
         bot.edit_message_text(text, call.message.chat.id, call.message.message_id,
                               reply_markup=status_keyboard(order))
     except Exception as e:
-        if "BUTTON_USER_PRIVACY_RESTRICTED" in str(e):
+        if _button_user_error(e):
             try:
                 bot.edit_message_text(text, call.message.chat.id, call.message.message_id,
                                       reply_markup=status_keyboard(order, include_contact=False))
@@ -3546,8 +3565,13 @@ def cb_account_charge(call):
         orders = load_orders()
         order = next((o for o in orders if o["id"] == order_id), None)
         if order:
-            bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id,
-                                          reply_markup=status_keyboard(order))
+            try:
+                bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id,
+                                              reply_markup=status_keyboard(order))
+            except Exception as e:
+                if _button_user_error(e):
+                    bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id,
+                        reply_markup=status_keyboard(order, include_contact=False))
     except Exception:
         pass
 
@@ -4467,6 +4491,34 @@ def cmd_quiz_winners(message):
     text = "\n".join(lines)
     for i in range(0, len(text), 3800):
         bot.send_message(message.chat.id, text[i:i+3800])
+
+@bot.message_handler(commands=["karta", "card"])
+def cmd_order_card(message):
+    """Buyurtma kartasini (ma'lumot va tugmalar) qayta yuborish: /karta 7"""
+    if not is_owner(message.chat.id):
+        return
+    parts = (message.text or "").split()
+    if len(parts) < 2 or not parts[1].lstrip("#").isdigit():
+        bot.send_message(message.chat.id,
+            "Format: /karta 7  — bugungi 7-buyurtma ma'lumotini tugmalari bilan qayta yuboradi.")
+        return
+    no = int(parts[1].lstrip("#"))
+    day = today_key()
+    target = next((o for o in load_orders()
+                   if o.get("day_key") == day and o.get("daily_number") == no), None)
+    if not target:
+        bot.send_message(message.chat.id, f"Bugungi buyurtmalar orasida #{no} topilmadi.")
+        return
+    if target.get("latitude") is not None:
+        try:
+            bot.send_location(message.chat.id, target["latitude"], target["longitude"])
+        except Exception:
+            pass
+    try:
+        kb = status_keyboard(target)
+    except Exception:
+        kb = None
+    send_order_card(message.chat.id, order_card_text(target), target, kb)
 
 @bot.message_handler(commands=["chek"])
 def cmd_reprint(message):
