@@ -1403,12 +1403,13 @@ async def ads_review():
 
 async def log_recent_posts():
     """Tashxis: havolasiz/telefonsiz guruhlarda oxirgi postlarimiz (yozuvi bormi)."""
-    for gid in list(STATE.get("nophone") or []):
+    extra = [x.strip() for x in os.environ.get("DIAG_GROUPS", "").split(",") if x.strip()]
+    for gid in list(dict.fromkeys(list(STATE.get("nophone") or []) + extra)):
         try:
             rows = []
-            async for m in client.iter_messages(int(gid), from_user="me", limit=10):
-                rows.append(f"{m.id}@{m.date.astimezone(TZ):%H:%M} g{m.grouped_id or '-'} "
-                            f"matn={len((m.message or '').strip())}")
+            async for m in client.iter_messages(int(gid), from_user="me", limit=20):
+                rows.append(f"{m.id}@{m.date.astimezone(TZ):%m-%d %H:%M} g{m.grouped_id or '-'} "
+                            f"matn={len((m.message or '').strip())}{' FWD' if m.fwd_from else ''}")
             print(f"[tashxis] {STATE['groups'].get(gid, gid)}: " + " | ".join(rows))
             ids_env = os.environ.get("DIAG_IDS", "")
             if ids_env:
