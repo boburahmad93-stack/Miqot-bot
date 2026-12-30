@@ -1477,6 +1477,9 @@ async def log_recent_posts():
                 print(f"[tashxis] id'lar {a}-{b}: " + " | ".join(
                     f"{i}:{'yoq' if m is None else ('men' if m.out else 'boshqa')}"
                     f"{'' if m is None else ' matn=' + str(len((m.message or '').strip()))}"
+                    f"{'' if m is None else ' ' + m.date.astimezone(TZ).strftime('%H:%M')}"
+                    f"{'' if m is None or not m.fwd_from else ' FWD(' + str(getattr(m.fwd_from, 'from_id', None)) + ',' + str(getattr(m.fwd_from, 'post_author', None)) + ')'}"
+                    f"{'' if m is None or not m.grouped_id else ' g' + str(m.grouped_id)[-4:]}"
                     for i, m in zip(range(a, b + 1), ms)))
         except Exception as e:
             print(f"[tashxis] {gid}: {e!r}")
