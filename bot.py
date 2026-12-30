@@ -8949,9 +8949,9 @@ def api_watch_alert():
         return jsonify({"error": "forbidden"}), 403
     body = request.get_json(silent=True) or {}
     html_text = str(body.get("html") or "")[:4000]
-    if not html_text or not OWNER_CHAT_ID:
+    if not html_text or (not OWNER_CHAT_ID and not body.get("also")):
         return jsonify({"error": "empty"}), 400
-    targets = [OWNER_CHAT_ID]
+    targets = [OWNER_CHAT_ID] if body.get("owner", True) else []   # owner=false: egasining shaxsiy chatiga yubormaslik
     for x in body.get("also") or []:          # masalan, avto-e'lon (Admin) akkauntining o'zi
         try:
             x = int(x)

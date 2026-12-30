@@ -898,7 +898,8 @@ async def bot_alert(html_text):
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as sess:
             also = [ME_ID["v"]] if ME_ID["v"] and os.environ.get("ALERT_TO_SELF", "1") == "1" else []
             async with sess.post(f"{BOT_API_URL}/api/kuzatuv", params={"key": STATS_KEY},
-                                 json={"html": html_text, "also": also}) as r:
+                                 json={"html": html_text, "also": also,
+                                       "owner": os.environ.get("ALERT_TO_OWNER", "1") == "1"}) as r:
                 data = await r.json(content_type=None) if r.content_type else {}
                 if r.status != 200:
                     print(f"[kuzatuv] botga ketmadi: HTTP {r.status} {data}")
@@ -1001,7 +1002,7 @@ async def apply_watch_only_env():
 
 async def bot_alert_test_once():
     """Yangi o'rnatilgandan keyin bir marta: bot orqali sinov xabari (egasiga va Admin akkauntga)."""
-    if STATE["watch"].get("bot_test2_done"):
+    if STATE["watch"].get("bot_test3_done"):
         return
     await asyncio.sleep(120)      # Miqot bot ham yangilanib olsin
     name = await bot_name()
@@ -1016,11 +1017,11 @@ async def bot_alert_test_once():
         except Exception as e:
             print(f"[kuzatuv] botni ishga tushirib bo'lmadi: {e!r}")
     ok = await bot_alert("✅ <b>Sinov</b>: guruhlarda ovqat, dastavka yoki ziyofat so'ralsa, "
-                         "ogohlantirish endi shu botga ham keladi (Saqlangan xabarlarga ham).")
+                         "ogohlantirish shu chatga keladi (Saqlangan xabarlarga ham).")
     print(f"[kuzatuv] bot sinov xabari: {'ketdi' if ok else 'ketmadi'}")
     if ok:
         async with STATE_LOCK:
-            STATE["watch"]["bot_test2_done"] = now().isoformat()
+            STATE["watch"]["bot_test3_done"] = now().isoformat()
             save_state(STATE)
 
 
