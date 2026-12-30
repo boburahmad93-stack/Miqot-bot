@@ -8951,17 +8951,32 @@ def api_watch_alert():
     html_text = str(body.get("html") or "")[:4000]
     if not html_text or not OWNER_CHAT_ID:
         return jsonify({"error": "empty"}), 400
-    try:
-        bot.send_message(OWNER_CHAT_ID, html_text, parse_mode="HTML", disable_web_page_preview=True)
-    except Exception as e:
-        print(f"Kuzatuv ogohlantirishi HTML bilan ketmadi, oddiy matn bilan: {e}")
+    targets = [OWNER_CHAT_ID]
+    for x in body.get("also") or []:          # masalan, avto-e'lon (Admin) akkauntining o'zi
+        try:
+            x = int(x)
+        except Exception:
+            continue
+        if x and x not in targets:
+            targets.append(x)
+    ok_any, results = False, {}
+    for chat_id in targets:
+        try:
+            bot.send_message(chat_id, html_text, parse_mode="HTML", disable_web_page_preview=True)
+            ok_any, results[str(chat_id)] = True, "ok"
+            continue
+        except Exception as e:
+            print(f"Kuzatuv ogohlantirishi HTML bilan ketmadi ({chat_id}), oddiy matn bilan: {e}")
         plain = re.sub(r'<a href="tg://user\?id=\d+">(.*?)</a>', r"\1", html_text)
         try:
-            bot.send_message(OWNER_CHAT_ID, plain, parse_mode="HTML", disable_web_page_preview=True)
+            bot.send_message(chat_id, plain, parse_mode="HTML", disable_web_page_preview=True)
+            ok_any, results[str(chat_id)] = True, "ok"
         except Exception as e2:
-            print(f"Kuzatuv ogohlantirishi yuborilmadi: {e2}")
-            return jsonify({"error": "send"}), 502
-    return jsonify({"ok": True})
+            print(f"Kuzatuv ogohlantirishi yuborilmadi ({chat_id}): {e2}")
+            results[str(chat_id)] = "xato"
+    if not ok_any:
+        return jsonify({"error": "send", "results": results}), 502
+    return jsonify({"ok": True, "results": results})
 
 @bot.message_handler(commands=["havola_hisobot", "link_report"])
 def cmd_invite_report(message):
