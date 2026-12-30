@@ -1422,14 +1422,20 @@ async def diag_forwards():
                 if m.date < start:
                     break
                 f = m.fwd_from
-                if not f or not getattr(f, "from_id", None) or type(f.from_id).__name__ != "PeerChannel":
+                if not f:
+                    continue
+                if m.out and type(getattr(f, "from_id", None)).__name__ != "PeerChannel":
+                    print(f"[uzatish] {STATE['groups'].get(gid) or gid}: {m.id}@{m.date.astimezone(TZ):%H:%M} "
+                          f"men uzatganman, manba={f.from_id} nom={f.from_name}")
+                    continue
+                if not getattr(f, "from_id", None) or type(f.from_id).__name__ != "PeerChannel":
                     continue
                 try:
                     ch = await client.get_entity(f.from_id)
                     chname = getattr(ch, "title", "?")
                 except Exception:
                     chname = str(f.from_id.channel_id)
-                if "miqot" not in chname.lower():
+                if "miqot" not in chname.lower() and not m.out:
                     continue
                 print(f"[uzatish] {STATE['groups'].get(gid) or gid}: {m.id}@{m.date.astimezone(TZ):%H:%M} "
                       f"kanal={chname} imzo={f.post_author} yuboruvchi={m.sender_id} men={m.out} "
@@ -1437,6 +1443,7 @@ async def diag_forwards():
             await asyncio.sleep(1)
         except Exception as e:
             print(f"[uzatish] {gid}: {e!r}")
+    print(f"[uzatish] tekshiruv tugadi: {len(gids)} ta guruh")
 
 
 async def log_recent_posts():
