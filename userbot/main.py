@@ -1485,6 +1485,58 @@ async def diag_title():
             print(f"[nom]   {e!r}")
 
 
+async def diag_fwd2():
+    """DIAG_FWD2=1: uzatilgan albom qayerdan — 7 kunlik uzatishlarimiz, rejalashtirilgan xabarlar,
+    Miqot kanallaridagi oxirgi postlar. Faqat o'qiydi."""
+    if os.environ.get("DIAG_FWD2") != "1" and not os.environ.get("DIAG_TITLE"):
+        return
+    from telethon.tl.functions.messages import GetScheduledHistoryRequest
+    q = os.environ.get("DIAG_TITLE", "saudiyadagi").lower()
+    since = now() - timedelta(days=7)
+    gids = list(STATE["groups"]) + list(STATE["watch"].get("only", {}))
+    async for dlg in client.iter_dialogs():
+        name = dlg.name or ""
+        gid = str(utils.get_peer_id(dlg.entity))
+        low = name.lower()
+        if "miqot" in low and getattr(dlg.entity, "broadcast", False):
+            try:
+                rows = []
+                async for m in client.iter_messages(dlg.entity, limit=25):
+                    rows.append(f"{m.id}@{m.date.astimezone(TZ):%m-%d %H:%M} v={m.views} "
+                                f"imzo={m.post_author} g{str(m.grouped_id or '-')[-4:]} matn={len((m.message or '').strip())}")
+                print(f"[kanal] {gid} | {name} | @{getattr(dlg.entity, 'username', None)} | "
+                      f"imzo_yoniq={getattr(dlg.entity, 'signatures', None)} | " + " ; ".join(rows))
+            except Exception as e:
+                print(f"[kanal] {gid}: {e!r}")
+            continue
+        if not (low.startswith(q) or gid in gids):
+            continue
+        try:
+            sch = await client(GetScheduledHistoryRequest(peer=dlg.entity, hash=0))
+            msgs = getattr(sch, "messages", []) or []
+            if msgs:
+                print(f"[rejali] {gid} | {name}: {len(msgs)} ta: " + " ; ".join(
+                    f"{m.id}@{m.date.astimezone(TZ):%m-%d %H:%M}{' FWD' if getattr(m, 'fwd_from', None) else ''}"
+                    f" g{str(getattr(m, 'grouped_id', None) or '-')[-4:]}" for m in msgs[:20]))
+        except Exception as e:
+            print(f"[rejali] {gid}: {e!r}")
+        if low.startswith(q):
+            try:
+                rows = []
+                async for m in client.iter_messages(dlg.entity, from_user="me", limit=200):
+                    if m.date < since:
+                        break
+                    if m.fwd_from:
+                        rows.append(f"{m.id}@{m.date.astimezone(TZ):%m-%d %H:%M} manba={getattr(m.fwd_from, 'from_id', None)} "
+                                    f"imzo={m.fwd_from.post_author} g{str(m.grouped_id or '-')[-4:]} matn={len((m.message or '').strip())}")
+                print(f"[uzat7] {gid} | {name} | a'zo={getattr(dlg.entity, 'participants_count', None)} | "
+                      f"forum={getattr(dlg.entity, 'forum', None)} | {len(rows)} ta: " + " ; ".join(rows[:30]))
+            except Exception as e:
+                print(f"[uzat7] {gid}: {e!r}")
+        await asyncio.sleep(0.5)
+    print("[uzat7] tugadi")
+
+
 async def log_recent_posts():
     """Tashxis: havolasiz/telefonsiz guruhlarda oxirgi postlarimiz (yozuvi bormi)."""
     extra = [x.strip() for x in os.environ.get("DIAG_GROUPS", "").split(",") if x.strip()]
@@ -2123,6 +2175,7 @@ async def start_client(c):
     asyncio.create_task(log_menu_caption())
     asyncio.create_task(log_recent_posts())
     asyncio.create_task(diag_forwards())
+    asyncio.create_task(diag_fwd2())
     asyncio.create_task(diag_title())
     await ads_review()
     asyncio.create_task(slow_loop())
