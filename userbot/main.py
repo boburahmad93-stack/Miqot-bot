@@ -1401,6 +1401,44 @@ async def ads_review():
         print(f"[reklama] olib tashlandi: {dropped}; qoldi {len(keep)} ta")
 
 
+async def diag_forwards():
+    """Tashxis (DIAG_FWD=1): bugun guruhlarda kanaldan uzatilgan xabarlar kim tomonidan yuborilgan,
+    va Admin akkauntning faol seanslari. Faqat o'qiydi."""
+    if os.environ.get("DIAG_FWD") != "1":
+        return
+    from telethon.tl.functions.account import GetAuthorizationsRequest
+    try:
+        auths = await client(GetAuthorizationsRequest())
+        for a in auths.authorizations:
+            print(f"[seans] {a.app_name} {a.app_version} | {a.device_model} {a.platform} | "
+                  f"{a.country} | oxirgi: {a.date_active:%m-%d %H:%M} UTC | joriy={a.current}")
+    except Exception as e:
+        print(f"[seans] {e!r}")
+    start = slot_dt(now(), "00:00")
+    gids = list(STATE["groups"]) + list(STATE["watch"].get("only", {}))
+    for gid in gids:
+        try:
+            async for m in client.iter_messages(int(gid), limit=300):
+                if m.date < start:
+                    break
+                f = m.fwd_from
+                if not f or not getattr(f, "from_id", None) or type(f.from_id).__name__ != "PeerChannel":
+                    continue
+                try:
+                    ch = await client.get_entity(f.from_id)
+                    chname = getattr(ch, "title", "?")
+                except Exception:
+                    chname = str(f.from_id.channel_id)
+                if "miqot" not in chname.lower():
+                    continue
+                print(f"[uzatish] {STATE['groups'].get(gid) or gid}: {m.id}@{m.date.astimezone(TZ):%H:%M} "
+                      f"kanal={chname} imzo={f.post_author} yuboruvchi={m.sender_id} men={m.out} "
+                      f"albom={m.grouped_id or '-'} matn={len((m.message or '').strip())}")
+            await asyncio.sleep(1)
+        except Exception as e:
+            print(f"[uzatish] {gid}: {e!r}")
+
+
 async def log_recent_posts():
     """Tashxis: havolasiz/telefonsiz guruhlarda oxirgi postlarimiz (yozuvi bormi)."""
     extra = [x.strip() for x in os.environ.get("DIAG_GROUPS", "").split(",") if x.strip()]
@@ -2035,6 +2073,7 @@ async def start_client(c):
     await seed_last_post()
     asyncio.create_task(log_menu_caption())
     asyncio.create_task(log_recent_posts())
+    asyncio.create_task(diag_forwards())
     await ads_review()
     asyncio.create_task(slow_loop())
     asyncio.create_task(scan_today_captions())
