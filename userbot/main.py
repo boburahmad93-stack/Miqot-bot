@@ -1364,6 +1364,10 @@ async def ads_review():
             txt = f"(o'qib bo'lmadi: {e!r})"
         first = txt.strip().replace("\n", " ")[:80]
         print(f"[reklama] {i}. id={ad['msg_id']} sana={ad.get('date')} — {first}")
+        if os.environ.get("AD_FULL_LOG") == "1":
+            t2, _ = clean_caption(next((x for x in items if (x.message or "").strip()), items[0])) if items else ("", [])
+            print(f"[reklama] {i}. to'liq: " + t2.replace("\n", " ⏎ "))
+            print(f"[reklama] {i}. telefonsiz: " + strip_links(t2, [], True)[0].replace("\n", " ⏎ "))
         if match and match in kuzatuv.normalize(txt):
             dropped.append(ad["msg_id"])
         else:
