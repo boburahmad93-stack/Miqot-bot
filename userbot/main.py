@@ -1460,6 +1460,31 @@ async def diag_forwards():
     print(f"[uzatish] tekshiruv tugadi: {len(gids)} ta guruh")
 
 
+async def diag_title():
+    """DIAG_TITLE: shu so'z bilan boshlanadigan barcha chatlar va ulardagi oxirgi uzatilgan postlarimiz."""
+    q = os.environ.get("DIAG_TITLE", "").lower()
+    if not q:
+        return
+    start = slot_dt(now(), "00:00")
+    async for dlg in client.iter_dialogs():
+        if not (dlg.name or "").lower().startswith(q):
+            continue
+        gid = str(utils.get_peer_id(dlg.entity))
+        kind = type(dlg.entity).__name__
+        sel = "menyu" if gid in STATE["groups"] else ("kuzatuv" if gid in STATE["watch"]["only"] else "ro'yxatda yo'q")
+        a = getattr(dlg.entity, "participants_count", None)
+        print(f"[nom] {gid} | {dlg.name} | {kind} | a'zo={a} | {sel}")
+        try:
+            async for m in client.iter_messages(dlg.entity, from_user="me", limit=30):
+                if m.date < start:
+                    break
+                if m.fwd_from:
+                    print(f"[nom]   {m.id}@{m.date.astimezone(TZ):%H:%M} UZATILGAN manba={getattr(m.fwd_from, 'from_id', None)} "
+                          f"imzo={m.fwd_from.post_author} albom={str(m.grouped_id or '-')[-4:]} matn={len((m.message or '').strip())}")
+        except Exception as e:
+            print(f"[nom]   {e!r}")
+
+
 async def log_recent_posts():
     """Tashxis: havolasiz/telefonsiz guruhlarda oxirgi postlarimiz (yozuvi bormi)."""
     extra = [x.strip() for x in os.environ.get("DIAG_GROUPS", "").split(",") if x.strip()]
@@ -2098,6 +2123,7 @@ async def start_client(c):
     asyncio.create_task(log_menu_caption())
     asyncio.create_task(log_recent_posts())
     asyncio.create_task(diag_forwards())
+    asyncio.create_task(diag_title())
     await ads_review()
     asyncio.create_task(slow_loop())
     asyncio.create_task(scan_today_captions())
