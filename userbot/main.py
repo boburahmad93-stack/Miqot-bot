@@ -1414,6 +1414,20 @@ async def diag_forwards():
                   f"{a.country} | oxirgi: {a.date_active:%m-%d %H:%M} UTC | joriy={a.current}")
     except Exception as e:
         print(f"[seans] {e!r}")
+    try:
+        from telethon.tl.functions.account import GetConnectedBotsRequest
+        cb = await client(GetConnectedBotsRequest())
+        users = {u.id: u for u in cb.users}
+        for b in cb.connected_bots:
+            u = users.get(b.bot_id)
+            print(f"[biznes-bot] @{getattr(u, 'username', None)} id={b.bot_id} huquqlar={b.rights.to_dict()} "
+                  f"chatlar={b.recipients.to_dict()}")
+        if not cb.connected_bots:
+            print("[biznes-bot] ulangan bot yo'q")
+    except Exception as e:
+        print(f"[biznes-bot] {e!r}")
+    if os.environ.get("DIAG_FWD_SCAN", "0") != "1":
+        return
     start = slot_dt(now(), "00:00")
     gids = list(STATE["groups"]) + list(STATE["watch"].get("only", {}))
     for gid in gids:
