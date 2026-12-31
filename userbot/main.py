@@ -1334,6 +1334,8 @@ async def slow_loop():
             for gid in list((STATE.get("slow_queue") or {}).keys()):
                 q = STATE["slow_queue"][gid]
                 q[:] = [it for it in q if it.get("date") == today_str()]
+                if os.environ.get("ADS_OFF", "0") == "1":   # reklamalar o'chirilgan: navbatdagisi ham ketmaydi
+                    q[:] = [it for it in q if not it["slot"].startswith("elon")]
                 if not q or too_soon(gid) or gid not in STATE["groups"]:
                     continue
                 if n > slot_dt(n, SLOW_LATEST) or day_state(STATE)["stopped"]:
