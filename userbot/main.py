@@ -76,6 +76,8 @@ AD_FIXED = [s.strip() for s in os.environ.get(
 def ad_slots():
     """Reklama vaqtlari: haftalik faollik bo'yicha o'zi tanlaganlari (yoki Railway'dagi AD_SLOTS)
     va har doim turadigan AD_FIXED kechki vaqtlar."""
+    if os.environ.get("ADS_OFF", "0") == "1":   # reklamalar vaqtincha o'chirilgan (matnlari saqlanadi)
+        return []
     auto = STATE.get("ad_slots") or []
     if len(auto) != AD_COUNT:          # soni o'zgargan bo'lsa, Railway'dagi AD_SLOTS ishlatiladi
         auto = ENV_AD_SLOTS
@@ -699,7 +701,7 @@ async def cmd_status(event):
     lines = [f"📊 Bugun ({today_str()})",
              f"Asosiy menyu: {menu}",
              f"Nonushta menyusi: {bf}",
-             f"Reklamalar: {len(STATE['ads'])} ta, vaqtlari: {', '.join(ad_slots())}",
+             f"Reklamalar: {len(STATE['ads'])} ta, vaqtlari: {', '.join(ad_slots()) or 'o‘chirilgan'}",
              f"Guruhlar: {len(STATE['groups'])} ta",
              f"Kuzatuv: {'yoqilgan' if STATE['watch'].get('on') else 'o‘chirilgan'}, bugun "
              f"{watch_stats()['alerts']} ta so'rov topildi (#kuzatuv)",
