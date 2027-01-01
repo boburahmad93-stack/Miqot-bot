@@ -2023,6 +2023,7 @@ def main_keyboard(user_id=None, username=None, lang=None):
             hisob_url = f"{WEBAPP_URL}/hisob?{params}"
             kb.row(types.KeyboardButton("📒 Nasiya va avans",
                                         web_app=types.WebAppInfo(url=hisob_url)))
+            kb.row(types.KeyboardButton(YOL_BTN))
     try:
         if user_id and user_id in users_with_delivery():
             kb.row(types.KeyboardButton(t("btn_repeat", lang)))
@@ -2306,6 +2307,304 @@ def tgdraft_kb(token, admin_id, admin_uname, join_to=None):
     kb.add(types.InlineKeyboardButton("❌ Qoralamani o'chirish",
                                       callback_data=f"tgd:del:{token}"))
     return kb
+
+# ───────────────────── 🗺 Yo'l tartiblash (faqat admin) ─────────────────────
+# Admin bir nechta zakaz manzilini tashlaydi, bot ularni haqiqiy yo'l masofasi
+# bo'yicha eng qisqa aylanish tartibida terib, bitta Google Maps havolasini beradi.
+YOL_BTN = "🗺 Yo'l"
+YOL_HERE_BTN = "📍 Turgan joyim"
+YOL_CALC_BTN = "✅ Hisobla"
+YOL_CANCEL_BTN = "❌ Bekor qilish"
+YOL_MAX_STOPS = 10          # Google Maps havolasi 9 ta oraliq nuqta + manzilni oladi
+OSRM_URL = os.environ.get("OSRM_URL", "https://router.project-osrm.org").rstrip("/")
+yol_state = {}              # user_id -> {"start": (lat, lon) yoki None, "stops": [...]}
+
+def yol_keyboard(has_start):
+    kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
+    if not has_start:
+        kb.row(types.KeyboardButton(YOL_HERE_BTN, request_location=True))
+    kb.row(types.KeyboardButton(YOL_CALC_BTN), types.KeyboardButton(YOL_CANCEL_BTN))
+    return kb
+
+def yol_haversine_m(a, b):
+    import math
+    r = 6371000.0
+    la1, lo1, la2, lo2 = map(math.radians, (a[0], a[1], b[0], b[1]))
+    h = (math.sin((la2 - la1) / 2) ** 2
+         + math.cos(la1) * math.cos(la2) * math.sin((lo2 - lo1) / 2) ** 2)
+    return 2 * r * math.asin(math.sqrt(h))
+
+_YOL_PATTERNS = [
+    r"!3d(-?\d{1,2}\.\d+)!4d(-?\d{1,3}\.\d+)",
+    r"[?&](?:q|query|ll|destination|daddr|center)=(?:loc:)?(-?\d{1,2}\.\d+)\s*(?:,|%2C)\s*(-?\d{1,3}\.\d+)",
+    r"/search/(-?\d{1,2}\.\d+)\s*(?:,|%2C)\+?\s*(-?\d{1,3}\.\d+)",
+    r"@(-?\d{1,2}\.\d+),(-?\d{1,3}\.\d+)",
+    r"(?<![\d.])(-?\d{1,2}\.\d{3,})\s*,\s*(-?\d{1,3}\.\d{3,})(?![\d.])",
+]
+
+def yol_coords_from_text(s):
+    if not s:
+        return None
+    for pat in _YOL_PATTERNS:
+        m = re.search(pat, s)
+        if m:
+            lat, lon = float(m.group(1)), float(m.group(2))
+            if -90 <= lat <= 90 and -180 <= lon <= 180:
+                return (lat, lon)
+    return None
+
+_YOL_URL_RE = re.compile(r"https?://\S+")
+
+def yol_parse_text(text):
+    """Matndan (lat, lon) va yorliqni topadi. Qisqa Google Maps havolasini ochib ko'radi."""
+    coords = yol_coords_from_text(text)
+    if not coords:
+        for url in _YOL_URL_RE.findall(text or ""):
+            host = urllib.parse.urlparse(url).netloc.lower()
+            if not any(h in host for h in ("goo.gl", "google.", "g.co")):
+                continue
+            try:
+                r = httpreq.get(url, allow_redirects=True, timeout=8,
+                                headers={"User-Agent": "Mozilla/5.0"})
+                coords = (yol_coords_from_text(urllib.parse.unquote(r.url))
+                          or yol_coords_from_text(urllib.parse.unquote(r.text[:200000])))
+            except Exception as e:
+                print(f"[yol] havolani ochib bo'lmadi: {e}")
+            if coords:
+                break
+    label = _YOL_URL_RE.sub("", text or "").strip()
+    label = re.sub(r"\s+", " ", label)
+    for pat in _YOL_PATTERNS:
+        label = re.sub(pat, "", label)
+    label = label.strip(" ,;:-")
+    return coords, label[:40]
+
+def yol_forward_name(message):
+    try:
+        fo = getattr(message, "forward_origin", None)
+        if fo is not None:
+            u = getattr(fo, "sender_user", None)
+            if u:
+                return " ".join(x for x in (u.first_name, u.last_name) if x)
+            n = getattr(fo, "sender_user_name", None)
+            if n:
+                return n
+        u = getattr(message, "forward_from", None)
+        if u:
+            return " ".join(x for x in (u.first_name, u.last_name) if x)
+        return getattr(message, "forward_sender_name", None) or ""
+    except Exception:
+        return ""
+
+def yol_matrix(points):
+    """Haqiqiy yo'l masofasi (metr) va vaqti (soniya) matritsasi. OSRM ishlamasa
+    to'g'ri chiziq × 1.4 bilan taxmin qilinadi, taxminiy=True qaytadi."""
+    n = len(points)
+    coord_str = ";".join(f"{lon:.6f},{lat:.6f}" for lat, lon in points)
+    try:
+        r = httpreq.get(f"{OSRM_URL}/table/v1/driving/{coord_str}",
+                        params={"annotations": "distance,duration"}, timeout=15)
+        data = r.json()
+        if data.get("code") == "Ok" and data.get("distances"):
+            dist, dur = data["distances"], data.get("durations") or [[None] * n for _ in range(n)]
+            approx = False
+            for i in range(n):
+                for j in range(n):
+                    if dist[i][j] is None:
+                        approx = True
+                        dist[i][j] = yol_haversine_m(points[i], points[j]) * 1.4
+                    if dur[i][j] is None:
+                        dur[i][j] = dist[i][j] / 11.0
+            return dist, dur, approx
+        print(f"[yol] OSRM javobi: {str(data)[:200]}")
+    except Exception as e:
+        print(f"[yol] OSRM xato: {e}")
+    dist = [[yol_haversine_m(points[i], points[j]) * 1.4 for j in range(n)] for i in range(n)]
+    dur = [[d / 11.0 for d in row] for row in dist]
+    return dist, dur, True
+
+def yol_best_order(dist):
+    """0-nuqtadan chiqib hamma nuqtani bir martadan aylanadigan eng qisqa ochiq yo'l
+    (Held–Karp, aniq yechim). Qaytadi: [1..n-1] ning tartibi."""
+    n = len(dist)
+    m = n - 1
+    if m <= 0:
+        return []
+    INF = float("inf")
+    full = 1 << m
+    dp = [[INF] * m for _ in range(full)]
+    par = [[-1] * m for _ in range(full)]
+    for j in range(m):
+        dp[1 << j][j] = dist[0][j + 1]
+    for mask in range(full):
+        row = dp[mask]
+        for j in range(m):
+            cur = row[j]
+            if cur == INF or not (mask >> j) & 1:
+                continue
+            for k in range(m):
+                if (mask >> k) & 1:
+                    continue
+                nm = mask | (1 << k)
+                v = cur + dist[j + 1][k + 1]
+                if v < dp[nm][k]:
+                    dp[nm][k] = v
+                    par[nm][k] = j
+    last = min(range(m), key=lambda j: dp[full - 1][j])
+    order, mask = [], full - 1
+    while last != -1:
+        order.append(last + 1)
+        prev = par[mask][last]
+        mask &= ~(1 << last)
+        last = prev
+    return order[::-1]
+
+def yol_path_len(dist, order):
+    tot, prev = 0.0, 0
+    for i in order:
+        tot += dist[prev][i]
+        prev = i
+    return tot
+
+def yol_km(m):
+    return f"{m / 1000:.1f}".replace(".", ",") + " km"
+
+def yol_min(s):
+    return f"{max(1, round(s / 60))} daq"
+
+def yol_maps_url(start, stops_in_order):
+    pts = [f"{lat:.6f},{lon:.6f}" for lat, lon in stops_in_order]
+    params = {"api": "1", "origin": f"{start[0]:.6f},{start[1]:.6f}",
+              "destination": pts[-1], "travelmode": "driving"}
+    if len(pts) > 1:
+        params["waypoints"] = "|".join(pts[:-1])
+    return "https://www.google.com/maps/dir/?" + urllib.parse.urlencode(params)
+
+def yol_compute(start, stops):
+    """stops: [{"lat","lon","label"}]. Natija matni va Maps havolasi."""
+    import html as _html
+    points = [start] + [(s["lat"], s["lon"]) for s in stops]
+    dist, dur, approx = yol_matrix(points)
+    order = yol_best_order(dist)
+    best = yol_path_len(dist, order)
+    given = yol_path_len(dist, list(range(1, len(points))))
+    total_t = yol_path_len(dur, order)
+    lines = ["🗺 <b>Eng qisqa yo'l tartibi</b>", ""]
+    prev = 0
+    for n, i in enumerate(order, 1):
+        s = stops[i - 1]
+        name = _html.escape(s.get("label") or f"{i}-manzil", quote=False)
+        link = f"https://maps.google.com/?q={s['lat']:.6f},{s['lon']:.6f}"
+        lines.append(f"{n}. <a href=\"{link}\">{name}</a> — {yol_km(dist[prev][i])}, "
+                     f"~{yol_min(dur[prev][i])}")
+        prev = i
+    lines.append("")
+    lines.append(f"Jami: <b>{yol_km(best)}</b>, ~{yol_min(total_t)} (tirbandliksiz)")
+    if len(order) > 1:
+        if given - best > 50:
+            lines.append(f"Siz tashlagan tartibda {yol_km(given)} bo'lardi — "
+                         f"{yol_km(given - best)} qisqardi.")
+        else:
+            lines.append("Siz tashlagan tartib ham eng qisqasi ekan.")
+    if approx:
+        lines.append("")
+        lines.append("⚠️ Yo'l xaritasi xizmati javob bermadi, masofa taxminiy "
+                     "(to'g'ri chiziq bo'yicha). Tartibni bir ko'zdan kechiring.")
+    url = yol_maps_url(start, [points[i] for i in order])
+    return "\n".join(lines), url, order
+
+@bot.message_handler(commands=["yol", "route"])
+@bot.message_handler(func=lambda m: m.text == YOL_BTN)
+def yol_begin(message):
+    uid = message.from_user.id
+    if not is_owner(message.chat.id):
+        return
+    yol_state[uid] = {"start": None, "stops": []}
+    bot.send_message(
+        message.chat.id,
+        "🗺 Yo'l tartiblash\n\n"
+        "1) Avval qayerdan chiqishingizni yuboring — «📍 Turgan joyim» tugmasini bosing "
+        "(oshxonada bo'lsangiz, oshxonadan hisoblanadi).\n"
+        "2) Keyin zakaz manzillarini birma-bir tashlang: lokatsiya, Google Maps havolasi "
+        "yoki mijozning xabarini forward qiling.\n"
+        f"3) Tugagach «{YOL_CALC_BTN}» ni bosing.\n\n"
+        f"Ko'pi bilan {YOL_MAX_STOPS} ta manzil.",
+        reply_markup=yol_keyboard(False))
+
+@bot.message_handler(func=lambda m: (m.from_user.id in yol_state
+                                     and not (m.content_type == "text" and m.text
+                                              and m.text.startswith("/"))),
+                     content_types=["text", "location", "venue"])
+def yol_collect(message):
+    uid, cid = message.from_user.id, message.chat.id
+    st = yol_state.get(uid)
+    if st is None:
+        return
+    text = message.text if message.content_type == "text" else None
+    if text == YOL_CANCEL_BTN:
+        yol_state.pop(uid, None)
+        bot.send_message(cid, "Bekor qilindi.",
+                         reply_markup=main_keyboard(uid, message.from_user.username))
+        return
+    if text == YOL_CALC_BTN:
+        if not st["start"]:
+            bot.send_message(cid, "Avval chiqish joyingizni yuboring — «📍 Turgan joyim».",
+                             reply_markup=yol_keyboard(False))
+            return
+        if not st["stops"]:
+            bot.send_message(cid, "Hali birorta zakaz manzili yo'q. Manzillarni tashlang.",
+                             reply_markup=yol_keyboard(True))
+            return
+        bot.send_chat_action(cid, "typing")
+        try:
+            matn, url, _ = yol_compute(st["start"], st["stops"])
+        except Exception as e:
+            print(f"[yol] hisoblashda xato: {e}")
+            bot.send_message(cid, "Hisoblashda xato chiqdi, qaytadan urinib ko'ring.",
+                             reply_markup=yol_keyboard(True))
+            return
+        yol_state.pop(uid, None)
+        ikb = types.InlineKeyboardMarkup()
+        ikb.add(types.InlineKeyboardButton("🧭 Google Maps'da ochish", url=url))
+        bot.send_message(cid, matn, parse_mode="HTML", reply_markup=ikb,
+                         disable_web_page_preview=True)
+        bot.send_message(cid, "Oq yo'l! 🚗",
+                         reply_markup=main_keyboard(uid, message.from_user.username))
+        return
+
+    coords, label = None, ""
+    if message.content_type == "location" and message.location:
+        coords = (message.location.latitude, message.location.longitude)
+    elif message.content_type == "venue" and message.venue:
+        coords = (message.venue.location.latitude, message.venue.location.longitude)
+        label = (message.venue.title or "")[:40]
+    elif text:
+        coords, label = yol_parse_text(text)
+    if not coords:
+        bot.send_message(cid, "Bu xabardan manzil topolmadim. Lokatsiya yoki Google Maps "
+                              "havolasini yuboring.", reply_markup=yol_keyboard(bool(st["start"])))
+        return
+
+    if not st["start"]:
+        st["start"] = coords
+        bot.send_message(cid, "✅ Chiqish joyi olindi. Endi zakaz manzillarini tashlang.",
+                         reply_markup=yol_keyboard(True))
+        return
+    label = label or yol_forward_name(message)
+    for s in st["stops"]:
+        if yol_haversine_m(coords, (s["lat"], s["lon"])) < 30:
+            bot.send_message(cid, "Bu manzil allaqachon qo'shilgan.",
+                             reply_markup=yol_keyboard(True))
+            return
+    if len(st["stops"]) >= YOL_MAX_STOPS:
+        bot.send_message(cid, f"Ko'pi bilan {YOL_MAX_STOPS} ta manzil. «{YOL_CALC_BTN}» ni bosing.",
+                         reply_markup=yol_keyboard(True))
+        return
+    n = len(st["stops"]) + 1
+    st["stops"].append({"lat": coords[0], "lon": coords[1], "label": label or f"{n}-manzil"})
+    bot.send_message(cid, f"📍 {n}-manzil qo'shildi" + (f" ({label})" if label else "")
+                          + f". Jami: {n} ta.", reply_markup=yol_keyboard(True))
+
 
 @bot.message_handler(func=lambda m: (is_forwarded(m)
                                      and is_staff_or_admin(m.chat.id)
